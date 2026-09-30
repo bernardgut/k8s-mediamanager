@@ -154,6 +154,9 @@ runAsNonRoot: true
 runAsUser: {{ .Values.global.puid }}
 runAsGroup: {{ .Values.global.pgid }}
 fsGroup: {{ .Values.global.pgid }}
+{{- /* WARNING: without OnRootMismatch, a CSI driver with fsGroupPolicy File chown-walks the
+whole media volume on every pod start. */}}
+fsGroupChangePolicy: OnRootMismatch
 seccompProfile:
   type: RuntimeDefault
 {{- end }}
