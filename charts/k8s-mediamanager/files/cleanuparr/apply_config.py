@@ -1262,6 +1262,52 @@ def validate_semantics(ds, errs, check_paths, unsupported=None):
         errs.append(f"{VALUES}.auth: set username and passwordHash together")
 
 
+# Secret files the chart mounts for {"$file": ...} references in the desired state.
+SECRET_FILE_ROOT = "/cleanuparr-secrets/"
+
+
+def resolve_file_refs(value, path, errs):
+    """Replace each {"$file": <path>} node with the text of that Secret file.
+
+    Args:
+        value: A node of the raw desired state.
+        path: The values path of the node, for error messages.
+        errs: The list that collects error messages; no message carries a file's content.
+
+    Returns:
+        The node with every file reference replaced by the file's text ("" when it failed).
+    """
+    if isinstance(value, dict):
+        if set(value) == {"$file"}:
+            ref = value["$file"]
+            if (not isinstance(ref, str) or not ref.startswith(SECRET_FILE_ROOT)
+                    or ".." in ref.split("/")):
+                errs.append(f"{path}: $file must name a file under {SECRET_FILE_ROOT}")
+                return ""
+            try:
+                with open(ref, "rb") as handle:
+                    data = handle.read()
+            except OSError as exc:
+                errs.append(f"{path}: cannot read {ref}: {type(exc).__name__}")
+                return ""
+            if data.endswith(b"\n"):
+                data = data[:-1]
+            try:
+                text = data.decode("utf-8")
+            except UnicodeDecodeError:
+                errs.append(f"{path}: {ref} is not UTF-8")
+                return ""
+            if not text or text != text.strip() or "\n" in text or "\r" in text:
+                errs.append(f"{path}: {ref} is empty, spans several lines or has surrounding whitespace")
+                return ""
+            remember_secret(text)
+            return text
+        return {key: resolve_file_refs(item, f"{path}.{key}", errs) for key, item in value.items()}
+    if isinstance(value, list):
+        return [resolve_file_refs(item, f"{path}[{index}]", errs) for index, item in enumerate(value)]
+    return value
+
+
 def load_desired(path, check_paths):
     try:
         with open(path, encoding="utf-8") as handle:
@@ -1269,7 +1315,8 @@ def load_desired(path, check_paths):
     except (OSError, ValueError) as exc:
         raise Fail(EXIT_INVALID, f"cannot read the desired state {path}: {type(exc).__name__}")
     errs = []
-    ds = normalize(DESIRED, raw, VALUES, errs)
+    raw = resolve_file_refs(raw, VALUES, errs)
+    ds = normalize(DESIRED, raw, VALUES, errs) if not errs else {}
     if not errs:
         validate_semantics(ds, errs, check_paths, _unsupported_rule_fields(raw, ds))
     if ds.get("schema") not in (None, DESIRED_SCHEMA):

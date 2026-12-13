@@ -4,6 +4,7 @@
   "component" "prowlarr"
   "gatewayName" .Values.gateway.restricted.name
   "gatewayNamespace" .Values.gateway.restricted.namespace
+  "sectionName" .Values.gateway.restricted.sectionName
   "hostname" .Values.gateway.restricted.hostname
   "path" .Values.prowlarr.ingress.path
   "port" .Values.prowlarr.service.port

@@ -19,6 +19,17 @@ global:
     repository: docker.io/alpine
     tag: "3.24"
     pullPolicy: IfNotPresent
+  # Init image with python3 for steps that derive files from mounted Secrets (qBittorrent WebUI hash).
+  pythonImage:
+    repository: docker.io/library/python
+    tag: "3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86"
+    pullPolicy: IfNotPresent
+  # Bump after changing a credential in its Secret: pods that read Secrets at start only roll on this.
+  credentialsRevision: "0"
+  # PrometheusRule with the *arr health alerts; needs the prometheus-operator CRDs and exportarr metrics.
+  prometheusRule:
+    enabled: false
+    labels: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Service account
@@ -61,12 +72,15 @@ gateway:
     name: "restricted-home-gateway"
     namespace: "cni"
     hostname: "k8s-mediamanager.k8s.test"
+    # Gateway listener to attach to; empty attaches to every listener whose hostname matches.
+    sectionName: ""
   # Public gateway for externally-accessible services (Plex)
   public:
     enabled: false
     name: "public-gateway"
     namespace: "cni"
     hostname: "k8s-plex.k8s.test"
+    sectionName: ""
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Plex Media Server
@@ -97,10 +111,9 @@ plex:
 
   # Preferences pinned on every boot: the image entrypoint applies each entry as
   # PLEX_PREFERENCE_<n> (setPref on Preferences.xml) before PMS starts, overriding
-  # whatever was saved via the web UI. secureConnections MUST stay "1" (Preferred)
-  # in this deployment: TLS terminates at the Gateway; the gateway->pod hop and
-  # kubelet probes are plain HTTP. Setting "Required" in the UI bricked the pod on
-  # 2026-08-06. Mapping: 0=Required 1=Preferred 2=Disabled.
+  # whatever was saved via the web UI. WARNING: secureConnections must stay "1"
+  # (Preferred) while TLS terminates at the Gateway: "Required" refuses the plain-HTTP
+  # gateway hop and kubelet probes. Mapping: 0=Required 1=Preferred 2=Disabled.
   preferences:
     secureConnections: "1"
 
@@ -586,6 +599,12 @@ qbittorrent:
     auth:
       username: "admin"
       password: "changeme1234"
+      # Secret with the WebUI password and an optional WebUI API key (qbt_ + 28 alphanumerics); when set,
+      # password above is ignored. The init derives the WebUI hash from it at every start.
+      existingSecret: ""
+      existingSecretKeys:
+        password: webui_password
+        apiKey: api_key
     # Peer sources beyond trackers (qBittorrent defaults). Off means fewer unsolicited
     # connections, but trackerless magnets may never fetch their metadata.
     peerDiscovery:

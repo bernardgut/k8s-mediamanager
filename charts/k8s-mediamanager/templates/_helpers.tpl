@@ -154,8 +154,8 @@ runAsNonRoot: true
 runAsUser: {{ .Values.global.puid }}
 runAsGroup: {{ .Values.global.pgid }}
 fsGroup: {{ .Values.global.pgid }}
-{{- /* WARNING: without OnRootMismatch, linstor-csi >=2.12 (CSIDriver fsGroupPolicy
-File) chown-walks the entire RWX media export on every pod start. */}}
+{{- /* WARNING: without OnRootMismatch, a CSI driver with fsGroupPolicy File chown-walks the
+whole media volume on every pod start. */}}
 fsGroupChangePolicy: OnRootMismatch
 seccompProfile:
   type: RuntimeDefault
@@ -249,9 +249,8 @@ capabilities:
     initialDelaySeconds: 15
     periodSeconds: 30
     timeoutSeconds: 10
-  # exportarr is a tiny metrics scraper; sensible bounded default so the sidecar
-  # is never the limitless container (p0 require-resources). Override per app via
-  # <component>.metrics.resources.
+  # Bounded default so the sidecar passes admission policies that require resources on every
+  # container. Override per app via <component>.metrics.resources.
   resources:
     {{- toYaml (.values.metrics.resources | default (dict "requests" (dict "cpu" "10m" "memory" "32Mi") "limits" (dict "cpu" "100m" "memory" "64Mi"))) | nindent 4 }}
 {{- end }}
@@ -319,6 +318,9 @@ spec:
   parentRefs:
     - name: {{ .gatewayName }}
       namespace: {{ .gatewayNamespace }}
+      {{- with .sectionName }}
+      sectionName: {{ . }}
+      {{- end }}
   hostnames:
     - {{ .hostname | quote }}
   rules:
@@ -493,6 +495,38 @@ spec:
 {{- end }}
 
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* qBittorrent WebUI credential Secret: existingSecret, else the one the chart */}}
+{{/* renders from qbittorrent.config.auth.password                             */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.qbittorrent.authSecretName" -}}
+{{- .Values.qbittorrent.config.auth.existingSecret | default (printf "%s-qbittorrent-auth" (include "k8s-mediamanager.fullname" .)) -}}
+{{- end }}
+
+{{- define "k8s-mediamanager.qbittorrent.authPasswordKey" -}}
+{{- if .Values.qbittorrent.config.auth.existingSecret -}}
+{{- (.Values.qbittorrent.config.auth.existingSecretKeys | default dict).password | default "webui_password" -}}
+{{- else -}}
+webui_password
+{{- end -}}
+{{- end }}
+
+{{/* WebUI API key in the existing Secret, or "" (the chart-rendered Secret carries no API key) */}}
+{{- define "k8s-mediamanager.qbittorrent.authApiKeyKey" -}}
+{{- if .Values.qbittorrent.config.auth.existingSecret -}}
+{{- (.Values.qbittorrent.config.auth.existingSecretKeys | default dict).apiKey | default "api_key" -}}
+{{- end -}}
+{{- end }}
+
+{{/* "true" when a Cleanuparr download client takes its credentials from this chart's qBittorrent */}}
+{{- define "k8s-mediamanager.cleanuparr.usesQbittorrent" -}}
+{{- if include "k8s-mediamanager.cleanuparr.configEnabled" . -}}
+{{- range ((.Values.cleanuparr.config | default dict).downloadClients | default list) -}}
+{{- if eq (toString .fromChart) "qbittorrent" }}true{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{/* Cleanuparr settings as code: the app version the reconciler was written    */}}
 {{/* for, read from the script so the two can never drift apart                */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
@@ -593,8 +627,8 @@ spec:
 {{- if not $qb.enabled -}}
 {{- fail (printf "%s.fromChart: qbittorrent.enabled is false" $at) -}}
 {{- end -}}
-{{- if not (and $qb.config.auth.username $qb.config.auth.password) -}}
-{{- fail (printf "%s.fromChart: set qbittorrent.config.auth.username and .password first" $at) -}}
+{{- if not (and $qb.config.auth.username (or $qb.config.auth.existingSecret $qb.config.auth.password)) -}}
+{{- fail (printf "%s.fromChart: set qbittorrent.config.auth.username and .existingSecret (or .password) first" $at) -}}
 {{- end -}}
 {{- range $key := list "typeName" "host" "urlBase" "username" "password" -}}
 {{- if not (kindIs "invalid" (index $client $key)) -}}
@@ -605,7 +639,8 @@ spec:
 {{- $_ = set $client "host" (printf "http://%s-qbittorrent:%v" $fullname $qb.service.webui.port) -}}
 {{- $_ = set $client "urlBase" "" -}}
 {{- $_ = set $client "username" (toString $qb.config.auth.username) -}}
-{{- $_ = set $client "password" (toString $qb.config.auth.password) -}}
+{{- /* The reconciler reads the password from the mounted Secret, so the desired state holds no secret. */ -}}
+{{- $_ = set $client "password" (dict "$file" (printf "/cleanuparr-secrets/%s/%s" (include "k8s-mediamanager.qbittorrent.authSecretName" $) (include "k8s-mediamanager.qbittorrent.authPasswordKey" $))) -}}
 {{- if kindIs "invalid" $client.externalUrl -}}
 {{- $_ = set $client "externalUrl" (include "k8s-mediamanager.cleanuparr.externalUrl" (dict "base" $base "values" $qb)) -}}
 {{- end -}}

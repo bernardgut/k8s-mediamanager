@@ -1039,6 +1039,43 @@ class SecretsTest(Base):
         self.assertEqual(leaked, [])
         self.assertEqual(text.count("(secret changed)"), 11)
 
+    def write_secret(self, name, content):
+        root = os.path.join(self.tmp, "secrets")
+        os.makedirs(root, exist_ok=True)
+        with open(os.path.join(root, name), "wb") as handle:
+            handle.write(content)
+        return root + "/", os.path.join(root, name)
+
+    def test_file_reference_supplies_the_password(self):
+        root, path = self.write_secret("webui_password", (QBT_PASSWORD + "\n").encode())
+        d = sample_desired()
+        d["downloadClients"][0]["password"] = {"$file": path}
+        with mock.patch.object(ac, "SECRET_FILE_ROOT", root):
+            out = self.apply_ok(d)
+        self.assertNotIn(QBT_PASSWORD, out)
+        con = db(self.config)
+        self.assertEqual(con.execute("SELECT password FROM download_clients").fetchone()[0], QBT_PASSWORD)
+
+    def test_file_reference_failures(self):
+        root, _ = self.write_secret("ok", b"value-1234")
+        for name, content, ref, needle in (
+                ("ok", b"value-1234", "/etc/passwd", "must name a file under"),
+                ("ok", b"value-1234", "{root}../ok", "must name a file under"),
+                ("missing", None, "{root}missing", "cannot read"),
+                ("empty", b"\n", "{root}empty", "is empty"),
+                ("multi", b"a-1234\nb-5678", "{root}multi", "spans several lines"),
+                ("spaced", b" value-1234", "{root}spaced", "surrounding whitespace")):
+            with self.subTest(name=name):
+                if content is not None:
+                    self.write_secret(name, content)
+                d = sample_desired()
+                d["downloadClients"][0]["password"] = {"$file": ref.format(root=root)}
+                with mock.patch.object(ac, "SECRET_FILE_ROOT", root):
+                    code, out = self.reconcile(d)
+                self.assertEqual(code, ac.EXIT_INVALID, out)
+                self.assertIn(needle, out)
+                self.assertNotIn("value-1234", out)
+
     def test_redaction_keeps_the_masks_and_runs_once(self):
         with mock.patch.object(ac, "_SECRETS", {"changed", "secret", "s3cr3t-value"}):
             self.assertEqual(ac.redact("api_key: (secret changed); was changed; s3cr3t-value"),
@@ -1088,8 +1125,11 @@ class HelmTest(unittest.TestCase):
         self.assertEqual((client["typeName"], client["host"], client["urlBase"], client["username"],
                           client["password"], client["externalUrl"]),
                          ("qbittorrent", "http://kmm-k8s-mediamanager-qbittorrent:8080", "", QBT_USER,
-                          QBT_PASSWORD, "https://media.example.test"))
+                          {"$file": "/cleanuparr-secrets/kmm-k8s-mediamanager-qbittorrent-auth/webui_password"},
+                          "https://media.example.test"))
         self.assertNotIn("fromChart", json.dumps(ds))
+        self.assertNotIn(QBT_PASSWORD, json.dumps(ds))
+        client["password"] = QBT_PASSWORD
         self.assertEqual((ds["schema"], ds["appVersion"], ds["mode"]), (1, ac.SUPPORTED_APP_VERSION, "apply"))
         for key in ("enabled", "resources", "externalBaseUrl"):
             self.assertNotIn(key, ds)
@@ -1097,6 +1137,13 @@ class HelmTest(unittest.TestCase):
         normalized = ac.normalize(ac.DESIRED, ds, ac.VALUES, errs)
         ac.validate_semantics(normalized, errs, False)
         self.assertEqual(errs, [])
+
+    def test_existing_secret_reference(self):
+        values = self.with_values((("qbittorrent", "config", "auth"),
+                                   {"username": QBT_USER, "password": "", "existingSecret": "kmm-qbittorrent",
+                                    "existingSecretKeys": {"password": "pw", "apiKey": "key"}}))
+        client = self.desired(values)["downloadClients"][0]
+        self.assertEqual(client["password"], {"$file": "/cleanuparr-secrets/kmm-qbittorrent/pw"})
 
     def test_external_base_url_override(self):
         values = copy.deepcopy(self.BASE)
@@ -1127,8 +1174,8 @@ class HelmTest(unittest.TestCase):
              "fromChart takes it from sonarr.apiKey"),
             ([lidarr, (("lidarr", "enabled"), False)], "lidarr.enabled is false"),
             ([(("qbittorrent", "enabled"), False)], "qbittorrent.enabled is false"),
-            ([(("qbittorrent", "config", "auth"), {"username": "", "password": ""})],
-             "set qbittorrent.config.auth.username and .password first"),
+            ([(("qbittorrent", "config", "auth"), {"username": "", "password": QBT_PASSWORD})],
+             "set qbittorrent.config.auth.username and .existingSecret (or .password) first"),
             ([(("cleanuparr", "config", "downloadClients"), [{"name": "q", "fromChart": "transmission"}])],
              "is not a chart component"),
             ([(("cleanuparr", "config", "downloadClients"), [{"name": "q", "fromChart": "qbittorrent",

@@ -1,0 +1,99 @@
+suite: qBittorrent WebUI credential
+templates:
+  - templates/qbittorrent/configmap.yaml
+  - templates/qbittorrent/deployment.yaml
+  - templates/qbittorrent/auth-secret.yaml
+tests:
+  - it: renders the 5.3 settings layout with the WebUI keys in [WebUI]
+    template: templates/qbittorrent/configmap.yaml
+    asserts:
+      - matchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: '\[Meta\]\nMigrationVersion=12\n'
+      - matchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: '\[WebUI\]\nHostHeaderValidation=false\nLocalHostAuth=true\nPort=8080\nUseUPnP=false\nUsername=admin\n$'
+      - notMatchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: 'WebUI\\(Username|Password_PBKDF2|LocalHostAuth)'
+      - notMatchRegex:
+          path: data["init-qbittorrent.py"]
+          pattern: 'grep'
+  - it: refuses an image older than the 5.3 layout
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      qbittorrent.image.tag: "5.2.1@sha256:0000000000000000000000000000000000000000000000000000000000000000"
+    asserts:
+      - failedTemplate:
+          errorPattern: "uses the 5.3 settings layout"
+  - it: accepts a rolling tag
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      qbittorrent.image.tag: rolling
+    asserts:
+      - isKind:
+          of: ConfigMap
+  - it: mounts the chart-rendered Secret into the init container only
+    template: templates/qbittorrent/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[0].volumeMounts
+          content: {name: qbittorrent-auth, mountPath: /qbittorrent-auth, readOnly: true}
+      - notContains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: qbittorrent-auth, mountPath: /qbittorrent-auth, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: qbittorrent-auth
+            secret: {secretName: RELEASE-NAME-k8s-mediamanager-qbittorrent-auth, defaultMode: 288}
+      - equal:
+          path: spec.template.spec.initContainers[0].command
+          value: ["python3", "-I", "-B", "/init-qbittorrent/init-qbittorrent.py"]
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content: {name: QBT_PASSWORD_FILE, value: /qbittorrent-auth/webui_password}
+      - notContains:
+          path: spec.template.spec.initContainers[0].env
+          content: {name: QBT_API_KEY_FILE, value: /qbittorrent-auth/api_key}
+  - it: uses the existing Secret, its keys and the API key
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      qbittorrent.config.auth.existingSecret: kmm-qbittorrent
+      qbittorrent.config.auth.password: ""
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: qbittorrent-auth
+            secret: {secretName: kmm-qbittorrent, defaultMode: 288}
+      - contains:
+          path: spec.template.spec.initContainers[0].env
+          content: {name: QBT_API_KEY_FILE, value: /qbittorrent-auth/api_key}
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content:
+            name: QBITTORRENT_PASSWORD
+            valueFrom: {secretKeyRef: {name: kmm-qbittorrent, key: webui_password}}
+  - it: renders no Secret when an existing one is named
+    template: templates/qbittorrent/auth-secret.yaml
+    set:
+      qbittorrent.config.auth.existingSecret: kmm-qbittorrent
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: fails without any credential source
+    template: templates/qbittorrent/auth-secret.yaml
+    set:
+      qbittorrent.config.auth.password: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "set qbittorrent.config.auth.existingSecret"
+  - it: rolls the pod when credentialsRevision changes
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      global.credentialsRevision: "7"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["credentials/revision"]
+          value: "7"

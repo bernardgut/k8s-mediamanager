@@ -4,6 +4,7 @@
   "component" "plex"
   "gatewayName" .Values.gateway.public.name
   "gatewayNamespace" .Values.gateway.public.namespace
+  "sectionName" .Values.gateway.public.sectionName
   "hostname" .Values.gateway.public.hostname
   "path" "/"
   "port" .Values.plex.service.port

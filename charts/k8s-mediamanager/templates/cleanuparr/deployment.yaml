@@ -21,6 +21,7 @@ spec:
       annotations:
         checksum/cleanuparr-config-scripts: {{ printf "%s\n%s" (.Files.Get "files/cleanuparr/migrate.sh") (.Files.Get "files/cleanuparr/apply_config.py") | sha256sum }}
         checksum/cleanuparr-config: {{ include "k8s-mediamanager.cleanuparr.desiredState" . | sha256sum }}
+        credentials/revision: {{ .Values.global.credentialsRevision | quote }}
       {{- end }}
       labels:
         {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "cleanuparr") | nindent 8 }}
@@ -75,6 +76,11 @@ spec:
             - name: config-desired
               mountPath: /cleanuparr-desired
               readOnly: true
+            {{- if include "k8s-mediamanager.cleanuparr.usesQbittorrent" . }}
+            - name: qbittorrent-auth
+              mountPath: /cleanuparr-secrets/{{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+              readOnly: true
+            {{- end }}
           {{- with .Values.cleanuparr.config.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -146,6 +152,12 @@ spec:
           secret:
             secretName: {{ include "k8s-mediamanager.fullname" . }}-cleanuparr-config
             defaultMode: 288
+        {{- if include "k8s-mediamanager.cleanuparr.usesQbittorrent" . }}
+        - name: qbittorrent-auth
+          secret:
+            secretName: {{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+            defaultMode: 288
+        {{- end }}
         {{- end }}
       {{- with .Values.cleanuparr.nodeSelector }}
       nodeSelector:

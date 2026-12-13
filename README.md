@@ -246,8 +246,25 @@ versions stored in the library folders cannot be created either.
 ## qBittorrent: managed configuration
 
 `qBittorrent.conf` and `categories.json` are rendered by the chart and rewritten
-on every pod start; only the WebUI password hash survives, so WebUI changes do
-not persist.
+on every pod start, so WebUI changes do not persist. The file uses the qBittorrent
+5.3 settings layout (`[WebUI]` group, `MigrationVersion=12`); the chart refuses an
+image tag older than 5.3.0.
+
+**WebUI credential.** The init container (`global.pythonImage`) derives
+`[WebUI] Password_PBKDF2` from a Secret at every start and writes `[WebUI] APIKey`
+when the Secret holds one; nothing is carried over from the previous file, and the
+pod does not start without a usable password.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `qbittorrent.config.auth.existingSecret` | `""` | Secret with the WebUI password and an optional API key (`qbt_` + 28 letters or digits). Empty: the chart renders `<fullname>-qbittorrent-auth` from `qbittorrent.config.auth.password` |
+| `qbittorrent.config.auth.existingSecretKeys.password` / `.apiKey` | `webui_password` / `api_key` | Key names in that Secret |
+| `global.credentialsRevision` | `"0"` | Bump it after changing a credential in its Secret: the pods read Secrets at start only |
+
+Create the Secret without putting the value on a command line, e.g.
+`kubectl create secret generic kmm-qbittorrent --from-file=webui_password=/dev/stdin`
+with the password on standard input. \*arr download clients can use the API key
+instead of the username and password.
 
 | Value | Default | qBittorrent setting |
 |---|---|---|
@@ -433,7 +450,7 @@ Item fields (defaults in brackets):
 | List | Fields |
 |---|---|
 | `arr.<type>.instances[]` | `name`; `enabled` [true]; `version` [sonarr 4, radarr 6, lidarr 3, readarr 0.4, whisparr 2 (or 3), sportarr 3, lazyLibrarian 1]; `url`; `apiKey`; `externalUrl` [""]; `fromChart` [false]: sonarr, radarr and lidarr only, derives `url`, `apiKey` and `externalUrl` from this chart; `seeker` (sonarr and radarr only): `enabled` [false], the scope of proactive search, `skipTags` [], `activeDownloadLimit` [3], `minCycleTimeDays` [7], `monitoredOnly` [true], `useCutoff`, `useCustomFormatScore`, `ignoreStruckDownloads` [false] |
-| `downloadClients[]` | `name`; `enabled` [true]; `fromChart`: `qbittorrent` derives `typeName`, `host`, `urlBase`, the credentials from `qbittorrent.config.auth.*` (the chart does not set the WebUI password, so they must match the WebUI login) and, unless set, `externalUrl`; otherwise `typeName` (qbittorrent, deluge, transmission, utorrent, rtorrent), `host` (URL), `urlBase` [""], `username`, `password`; `externalUrl` [""]; `downloadDirectorySource` / `downloadDirectoryTarget` [""], both or neither; `seedingRules` []; `unlinked`, `deadTorrents`, `orphanedFiles` (absent = off) |
+| `downloadClients[]` | `name`; `enabled` [true]; `fromChart`: `qbittorrent` derives `typeName`, `host`, `urlBase`, the username from `qbittorrent.config.auth.username`, the password as a reference to the qBittorrent credential Secret (mounted into the reconciler, so the desired state holds no password) and, unless set, `externalUrl`; otherwise `typeName` (qbittorrent, deluge, transmission, utorrent, rtorrent), `host` (URL), `urlBase` [""], `username`, `password`; `externalUrl` [""]; `downloadDirectorySource` / `downloadDirectoryTarget` [""], both or neither; `seedingRules` []; `unlinked`, `deadTorrents`, `orphanedFiles` (absent = off) |
 | `…seedingRules[]` | list order is the evaluation order. `name`; `categories` (at least one); `privacyType` [public] (public, private, both); `maxRatio` [-1]; `minSeedTime` [0] and `maxSeedTime` [-1], in hours; `maxRatio` or `maxSeedTime` must be 0 or more; `deleteSourceFiles` [true]; `trackerPatterns` []; `action` [delete] (delete, stop); `minSeeders` [0] (not rtorrent); `tagsAll`, `tagsAny` [] (qbittorrent, transmission); `maxInactiveDays` [-1] (qbittorrent) |
 | `…unlinked` | `enabled` [false]; `targetCategory` [cleanuparr-unlinked]; `useTag` [false]; `categories` []; `ignoredRootDirs` [] |
 | `…deadTorrents` | `enabled` [false]; `targetCategory` [cleanuparr-dead]; `useTag` [false]; `maxStrikes` [0], at least 3 when enabled; `categories` []; not rtorrent |
@@ -500,7 +517,8 @@ cleanuparr:
 
 - `auth.username` and `auth.passwordHash` create the admin account only when
   `users.db` has none, that is, on a new or wiped volume. Generate the hash with
-  `htpasswd -nbBC 12 "" '<password>' | tr -d ':\n'`.
+  the password on standard input, never as an argument:
+  `htpasswd -niBC 12 '' | tr -d ':\n'`.
 - After that, the account is never changed, except for its API key when
   `auth.apiKey` is set.
 - Without these values, a new volume opens the setup wizard.
@@ -585,6 +603,17 @@ be added to your Graphana instance. Feel free to edit and submit Pull Requests o
 
 The sidecar's probes call exportarr's `/healthz`, which answers locally; only Prometheus
 scrapes of `/metrics` query the \*arr API.
+
+`global.prometheusRule.enabled` adds the `KmmArrHealth` alert (severity warning): an
+\*arr app has reported a download-client, indexer, root-folder, remote-path-mapping or
+import-mechanism error for 30 minutes. It reads exportarr's `*_system_health_issues`,
+so enable `metrics` on every app it should cover.
+
+## Gateway listeners
+
+`gateway.restricted.sectionName` and `gateway.public.sectionName` attach the routes to
+one listener of their gateway (for example the HTTPS one). Empty attaches them to every
+listener whose hostname matches, cleartext HTTP included.
 
 ## TODO
 - [X] Finish adding support for serviceAccount
