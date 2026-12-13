@@ -1,0 +1,50 @@
+suite: gateway listeners and health alerts
+templates:
+  - templates/sonarr/httproute.yaml
+  - templates/plex/httproute.yaml
+  - templates/prometheusrule.yaml
+tests:
+  - it: attaches to every listener by default
+    template: templates/sonarr/httproute.yaml
+    set:
+      gateway.restricted.enabled: true
+    asserts:
+      - notExists:
+          path: spec.parentRefs[0].sectionName
+  - it: pins the restricted listener
+    template: templates/sonarr/httproute.yaml
+    set:
+      gateway.restricted.enabled: true
+      gateway.restricted.sectionName: restricted-https
+    asserts:
+      - equal:
+          path: spec.parentRefs[0].sectionName
+          value: restricted-https
+  - it: pins the public listener for Plex
+    template: templates/plex/httproute.yaml
+    set:
+      gateway.public.enabled: true
+      gateway.public.sectionName: public-https
+    asserts:
+      - equal:
+          path: spec.parentRefs[0].sectionName
+          value: public-https
+  - it: renders the health rule only when enabled
+    template: templates/prometheusrule.yaml
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: alerts on *arr health errors as a warning
+    template: templates/prometheusrule.yaml
+    set:
+      global.prometheusRule.enabled: true
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[0].labels.severity
+          value: warning
+      - equal:
+          path: spec.groups[0].rules[0].for
+          value: 30m
+      - matchRegex:
+          path: spec.groups[0].rules[0].annotations.summary
+          pattern: '^\{\{ \$labels\.app \}\}: \{\{ \$labels\.source \}\} health error for 30 min$'

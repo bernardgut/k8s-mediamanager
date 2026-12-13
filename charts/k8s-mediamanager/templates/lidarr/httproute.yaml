@@ -4,6 +4,7 @@
   "component" "lidarr"
   "gatewayName" .Values.gateway.restricted.name
   "gatewayNamespace" .Values.gateway.restricted.namespace
+  "sectionName" .Values.gateway.restricted.sectionName
   "hostname" .Values.gateway.restricted.hostname
   "path" .Values.lidarr.ingress.path
   "port" .Values.lidarr.service.port

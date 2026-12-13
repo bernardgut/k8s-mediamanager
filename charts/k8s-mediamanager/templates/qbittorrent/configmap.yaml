@@ -1,4 +1,10 @@
 {{- if .Values.qbittorrent.enabled }}
+{{- /* The [WebUI] group and MigrationVersion 12 are the qBittorrent 5.3 settings layout (src/app/upgrade.cpp). */}}
+{{- $tag := toString .Values.qbittorrent.image.tag }}
+{{- $ver := regexFind "^v?[0-9]+\\.[0-9]+\\.[0-9]+" $tag | trimPrefix "v" }}
+{{- if and $ver (semverCompare "<5.3.0" $ver) }}
+{{- fail (printf "qbittorrent.image.tag %s: the managed qBittorrent.conf uses the 5.3 settings layout ([WebUI], MigrationVersion 12)" $tag) }}
+{{- end }}
 {{- /* Category names must match the download-client categories set in each *arr app. */}}
 {{- $categories := list }}
 {{- if .Values.radarr.enabled }}{{ $categories = concat $categories (list "radarr" "radarr-imported") }}{{ end }}
@@ -92,7 +98,7 @@ data:
     Accepted=true
 
     [Meta]
-    MigrationVersion=8
+    MigrationVersion=12
 
     [Network]
     PortForwardingEnabled=false
@@ -106,41 +112,100 @@ data:
     Scheduler\days=EveryDay
     Scheduler\start_time=@Variant(\0\0\0\xf\0\xa4\xcb\x80)
     Scheduler\end_time=@Variant(\0\0\0\xf\x1\x80\x85\x80)
-    WebUI\HostHeaderValidation=false
-    WebUI\LocalHostAuth=true
-    WebUI\UseUPnP=false
-    WebUI\Username={{ .Values.qbittorrent.config.auth.username }}
 
     [RSS]
     AutoDownloader\DownloadRepacks=true
     AutoDownloader\SmartEpisodeFilter=s(\\d+)e(\\d+), (\\d+)x(\\d+), "(\\d{4}[.\\-]\\d{1,2}[.\\-]\\d{1,2})", "(\\d{1,2}[.\\-]\\d{1,2}[.\\-]\\d{4})"
-  init-qbittorrent.sh: |
-    #!/bin/sh
-    set -eu
-    CONF_DIR="/config/qBittorrent"
-    CONF="$CONF_DIR/qBittorrent.conf"
 
-    mkdir -p "$CONF_DIR/logs"
+    [WebUI]
+    HostHeaderValidation=false
+    LocalHostAuth=true
+    Port={{ .Values.qbittorrent.service.webui.port }}
+    UseUPnP=false
+    Username={{ .Values.qbittorrent.config.auth.username }}
+  init-qbittorrent.py: |
+    """Write qBittorrent.conf from the managed template and the mounted WebUI credential."""
+    import base64
+    import hashlib
+    import os
+    import re
+    import sys
 
-    # Preserve password hash from existing config if present
-    PASS_LINE=""
-    if [ -f "$CONF" ]; then
-      PASS_LINE=$(grep -F 'WebUI\Password_PBKDF2=' "$CONF" || true)
-    fi
+    CONF_DIR = "/config/qBittorrent"
+    INIT_DIR = "/init-qbittorrent"
+    API_KEY_RE = re.compile(r"qbt_[A-Za-z0-9]{28}")
 
-    # Write managed config
-    cp /init-qbittorrent/qBittorrent.conf "$CONF"
-    cp /init-qbittorrent/categories.json "$CONF_DIR/categories.json"
 
-    # Restore preserved password hash
-    if [ -n "$PASS_LINE" ]; then
-      printf '%s\n' "$PASS_LINE" >> "$CONF.pw"
-      sed -i "/^WebUI.Username=/ r $CONF.pw" "$CONF"
-      rm -f "$CONF.pw"
-      echo "### Password hash preserved ###"
-    else
-      echo "### No existing password hash found — qBittorrent will generate a temporary password ###"
-    fi
+    def fail(message):
+        """Report a failure that names no secret value and stop the pod start."""
+        print(f"### qBittorrent init failed: {message} ###", file=sys.stderr)
+        sys.exit(1)
 
-    echo "### qBittorrent config initialized from Helm ConfigMap ###"
+
+    def read_secret(path, name):
+        """Return a Secret file's text without one trailing newline; fail on a missing or empty value."""
+        try:
+            with open(path, "rb") as handle:
+                data = handle.read()
+        except OSError:
+            fail(f"{name} is missing from the credential Secret")
+        if data.endswith(b"\n"):
+            data = data[:-1]
+        if not data or b"\n" in data or b"\r" in data:
+            fail(f"{name} is empty or spans several lines")
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError:
+            fail(f"{name} is not UTF-8")
+
+
+    def pbkdf2_line(password):
+        """Return the [WebUI] Password_PBKDF2 line qBittorrent derives for this password."""
+        salt = os.urandom(16)
+        key = hashlib.pbkdf2_hmac("sha512", password.encode("utf-8"), salt, 100000, 64)
+        return 'Password_PBKDF2="@ByteArray({}:{})"'.format(
+            base64.b64encode(salt).decode("ascii"), base64.b64encode(key).decode("ascii"))
+
+
+    def write_atomic(path, text):
+        """Write text to path through a temporary file and a rename."""
+        tmp = f"{path}.init-tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp, path)
+
+
+    def main():
+        """Render the conf and the categories, then drop a stale qBittorrent_new.conf."""
+        os.umask(0o077)
+        os.makedirs(os.path.join(CONF_DIR, "logs"), exist_ok=True)
+        with open(os.path.join(INIT_DIR, "qBittorrent.conf"), encoding="utf-8") as handle:
+            template = handle.read()
+        marker = "[WebUI]\n"
+        if template.count(marker) != 1:
+            fail("the managed qBittorrent.conf has no single [WebUI] section")
+        lines = [pbkdf2_line(read_secret(os.environ["QBT_PASSWORD_FILE"], "the WebUI password"))]
+        api_key_file = os.environ.get("QBT_API_KEY_FILE", "")
+        has_api_key = bool(api_key_file) and os.path.exists(api_key_file)
+        if has_api_key:
+            api_key = read_secret(api_key_file, "the WebUI API key")
+            if not API_KEY_RE.fullmatch(api_key):
+                fail("the WebUI API key is not qbt_ followed by 28 letters or digits")
+            lines.append(f"APIKey={api_key}")
+        write_atomic(os.path.join(CONF_DIR, "qBittorrent.conf"),
+                     template.replace(marker, marker + "\n".join(lines) + "\n", 1))
+        with open(os.path.join(INIT_DIR, "categories.json"), encoding="utf-8") as handle:
+            write_atomic(os.path.join(CONF_DIR, "categories.json"), handle.read())
+        stale = os.path.join(CONF_DIR, "qBittorrent_new.conf")
+        if os.path.exists(stale):
+            os.remove(stale)
+        print("### qBittorrent.conf written; WebUI password from the Secret, API key "
+              + ("set" if has_api_key else "not set") + " ###")
+
+
+    if __name__ == "__main__":
+        main()
 {{- end }}

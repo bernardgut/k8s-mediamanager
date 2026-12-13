@@ -19,6 +19,7 @@ spec:
         # without this checksum a config-only upgrade never restarts the pod.
         # Only .data is hashed, so a chart version bump alone does not restart it.
         checksum/init-config: {{ (include (print $.Template.BasePath "/qbittorrent/configmap.yaml") . | fromYaml).data | toJson | sha256sum }}
+        credentials/revision: {{ .Values.global.credentialsRevision | quote }}
       labels:
         {{- include "k8s-mediamanager.selectorLabels" (dict "context" . "component" "qbittorrent") | nindent 8 }}
         app: qbittorrent
@@ -31,23 +32,33 @@ spec:
         {{- include "k8s-mediamanager.podSecurityContext" . | nindent 8 }}
       initContainers:
         - name: config-qbittorrent
-          image: "{{ .Values.global.initImage.repository }}:{{ .Values.global.initImage.tag }}"
-          imagePullPolicy: {{ .Values.global.initImage.pullPolicy }}
-          command: ["/init-qbittorrent/init-qbittorrent.sh"]
+          image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
+          imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+          command: ["python3", "-I", "-B", "/init-qbittorrent/init-qbittorrent.py"]
+          env:
+            - name: QBT_PASSWORD_FILE
+              value: /qbittorrent-auth/{{ include "k8s-mediamanager.qbittorrent.authPasswordKey" . }}
+            {{- with include "k8s-mediamanager.qbittorrent.authApiKeyKey" . }}
+            - name: QBT_API_KEY_FILE
+              value: /qbittorrent-auth/{{ . }}
+            {{- end }}
           volumeMounts:
             - name: init-files
               mountPath: /init-qbittorrent
             - name: config
               mountPath: /config
+            - name: qbittorrent-auth
+              mountPath: /qbittorrent-auth
+              readOnly: true
           securityContext:
             {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 12 }}
           resources:
             requests:
               cpu: "10m"
-              memory: "16Mi"
+              memory: "32Mi"
             limits:
-              cpu: "100m"
-              memory: "64Mi"
+              cpu: "250m"
+              memory: "128Mi"
       containers:
         - name: qbittorrent
           securityContext:
@@ -111,7 +122,10 @@ spec:
             - name: QBITTORRENT_USERNAME
               value: {{ .Values.qbittorrent.config.auth.username | quote }}
             - name: QBITTORRENT_PASSWORD
-              value: {{ .Values.qbittorrent.config.auth.password | quote }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+                  key: {{ include "k8s-mediamanager.qbittorrent.authPasswordKey" . }}
             - name: QBITTORRENT_BASE_URL
               value: "http://localhost:{{ .Values.qbittorrent.service.webui.port }}"
           ports:
@@ -135,6 +149,11 @@ spec:
           configMap:
             defaultMode: 493
             name: {{ include "k8s-mediamanager.fullname" . }}-init-qbittorrent
+        {{- /* 288 = 0440: readable through fsGroup; only the init container mounts it. */}}
+        - name: qbittorrent-auth
+          secret:
+            secretName: {{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+            defaultMode: 288
         - name: config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "qbittorrent" "persistence" .Values.qbittorrent.persistence) }}

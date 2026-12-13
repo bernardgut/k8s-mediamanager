@@ -4,6 +4,7 @@
   "component" "tautulli"
   "gatewayName" .Values.gateway.restricted.name
   "gatewayNamespace" .Values.gateway.restricted.namespace
+  "sectionName" .Values.gateway.restricted.sectionName
   "hostname" .Values.gateway.restricted.hostname
   "path" .Values.tautulli.ingress.path
   "port" .Values.tautulli.service.port

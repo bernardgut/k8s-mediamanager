@@ -1,0 +1,32 @@
+{{- if .Values.global.prometheusRule.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-arr-health
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "monitoring") | nindent 4 }}
+    {{- with .Values.global.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: kmm-arr-health
+      rules:
+        # The *arr apps report a broken download client, indexer, root folder or path mapping only in their own UI.
+        - alert: KmmArrHealth
+          expr: >-
+            max by (namespace, app, source) (
+              label_replace(
+                {__name__=~"(sonarr|radarr|prowlarr|lidarr)_system_health_issues", type="error",
+                 source=~"DownloadClient.*|Indexer.*|RootFolderCheck|RemotePathMappingCheck|ImportMechanismCheck"},
+                "app", "$1", "__name__", "(.+)_system_health_issues")
+            ) > 0
+          # Rides out pod restarts and short indexer or client outages; a broken setup persists past it.
+          for: 30m
+          keep_firing_for: 1h
+          labels:
+            severity: warning
+          annotations:
+            summary: '{{`{{ $labels.app }}`}}: {{`{{ $labels.source }}`}} health error for 30 min'
+            description: 'The app stops grabbing or importing while this fires; its System > Status page names the fault.'
+{{- end }}

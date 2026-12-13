@@ -1,6 +1,6 @@
 {{- if and .Values.prowlarr.enabled .Values.prowlarr.metrics.enabled .Values.prowlarr.metrics.serviceMonitor }}
-{{- /* No extra endpoint for flaresolverr-metrics (:9191): byparr exposes no Prometheus metrics.
-       The exportarr sidecar (:9090, the "metrics" port) provides prowlarr metrics. */}}
+{{- /* Only the exportarr sidecar (the "metrics" port) is scraped: the FlareSolverr/byparr sidecar exposes no
+       Prometheus endpoint, and a scrape of it times out. */}}
 {{- include "k8s-mediamanager.servicemonitor" (dict
   "context" .
   "component" "prowlarr"
