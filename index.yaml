@@ -3,6 +3,26 @@ entries:
   k8s-mediamanager:
   - apiVersion: v2
     appVersion: 2.2.0
+    created: "2026-12-14T06:01:20.757210998Z"
+    description: Kubernetes media manager helm chart based on onedr0p rootless images
+    digest: 363e668859a034a54f9415f3d111f7b7524764b6d13464ca4f22378d10af56cc
+    home: https://github.com/bernardgut/k8s-mediamanager
+    keywords:
+    - sonarr
+    - radarr
+    - lidarr
+    - transmission
+    - plex
+    - media
+    maintainers:
+    - name: bernardgut
+    name: k8s-mediamanager
+    type: application
+    urls:
+    - https://github.com/bernardgut/k8s-mediamanager/releases/download/k8s-mediamanager-2.10.0/k8s-mediamanager-2.10.0.tgz
+    version: 2.10.0
+  - apiVersion: v2
+    appVersion: 2.2.0
     created: "2026-12-13T20:14:59.911773514Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: bed6bb4d6f0af58572849a8ee07adc39f7b14d426ba6fab587dcee8d25ef12df
@@ -111,4 +131,4 @@ entries:
     urls:
     - https://github.com/sekops-ch/k8s-mediamanager/releases/download/k8s-mediamanager-1.0.1/k8s-mediamanager-1.0.1.tgz
     version: 1.0.1
-generated: "2026-12-13T20:14:59.911806153Z"
+generated: "2026-12-14T06:01:20.75722964Z"
