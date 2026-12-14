@@ -96,24 +96,29 @@ spec:
               mountPath: /tmp
             - name: run
               mountPath: /run
-            - name: media
-              mountPath: /movies
-              subPath: {{ .Values.sharedStorage.subPaths.movies | quote }}
-              {{- if .Values.plex.mediaReadOnly }}
+            {{- include "k8s-mediamanager.validateDataVolumes" . }}
+            {{- $usedVolumes := list }}
+            {{- range $library := list "movies" "tv" "music" }}
+            {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" (get ($.Values.plex.libraryVolumes | default dict) $library) "where" (printf "plex.libraryVolumes.%s" $library)) }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $volume "where" (printf "plex.libraryVolumes.%s" $library)) }}
+              mountPath: /{{ $library }}
+              subPath: {{ index $.Values.sharedStorage.subPaths $library | quote }}
+              {{- if $.Values.plex.mediaReadOnly }}
               readOnly: true
               {{- end }}
-            - name: media
-              mountPath: /tv
-              subPath: {{ .Values.sharedStorage.subPaths.tv | quote }}
-              {{- if .Values.plex.mediaReadOnly }}
+            {{- $usedVolumes = append $usedVolumes $volume }}
+            {{- end }}
+            {{- range $i, $library := (.Values.plex.extraLibraries | default list) }}
+            {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $library.volume "where" (printf "plex.extraLibraries[%d].volume" $i)) }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $volume "where" (printf "plex.extraLibraries[%d]" $i)) }}
+              mountPath: {{ $library.mountPath | quote }}
+              subPath: {{ $library.subPath | quote }}
+              {{- if $.Values.plex.mediaReadOnly }}
               readOnly: true
               {{- end }}
-            - name: media
-              mountPath: /music
-              subPath: {{ .Values.sharedStorage.subPaths.music | quote }}
-              {{- if .Values.plex.mediaReadOnly }}
-              readOnly: true
-              {{- end }}
+            {{- $usedVolumes = append $usedVolumes $volume }}
+            {{- end }}
+            {{- $usedVolumes = concat $usedVolumes (include "k8s-mediamanager.extraMountVolumes" (dict "context" . "mounts" .Values.plex.extraVolumeMounts "volumes" .Values.plex.extraVolumes "where" "plex" "hint" "mount it with plex.libraryVolumes or plex.extraLibraries") | fromJsonArray) }}
             {{- if .Values.plex.transcode.enabled }}
             - name: plex-transcode
               mountPath: /transcode
@@ -126,9 +131,9 @@ spec:
             {{- toYaml . | nindent 12 }}
           {{- end }}
       volumes:
-        - name: media
-          persistentVolumeClaim:
-            claimName: {{ .Values.sharedStorage.existingClaim }}
+        {{- with include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" $usedVolumes) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - name: plex-config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "plex" "persistence" .Values.plex.persistence) }}

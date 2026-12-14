@@ -1,0 +1,1159 @@
+suite: library data volumes
+templates:
+  - templates/radarr/deployment.yaml
+  - templates/sonarr/deployment.yaml
+  - templates/prowlarr/deployment.yaml
+  - templates/plex/deployment.yaml
+  - templates/qbittorrent/deployment.yaml
+  - templates/qbittorrent/configmap.yaml
+  - templates/transmission/deployment.yaml
+  - templates/shared-storage-pvc.yaml
+  - templates/lidarr/deployment.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth.password: test-only
+tests:
+  - it: keeps the shared volume out of a pod that mounts none of it
+    template: templates/prowlarr/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: keeps the shared volume for a pod whose own extraVolumeMounts name it
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.extraVolumeMounts:
+        - {name: media, mountPath: /backup, subPath: backups/prowlarr}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: keeps the categories and qBittorrent settings unchanged without data volumes
+    template: templates/qbittorrent/configmap.yaml
+    asserts:
+      - equal:
+          path: data["categories.json"]
+          value: |
+            {
+              "lidarr": {
+                "save_path": ""
+              },
+              "radarr": {
+                "save_path": ""
+              },
+              "radarr-imported": {
+                "save_path": ""
+              },
+              "tv-sonarr": {
+                "save_path": ""
+              },
+              "tv-sonarr-imported": {
+                "save_path": ""
+              }
+            }
+      - notMatchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: UseCategoryPathsInManualMode|DisableAutoTMMByDefault
+  - it: keeps a trailing slash of dataMountPath as written
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.dataMountPath: /data/
+      sonarr.mediaSubPaths: []
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media, mountPath: /data/}
+  - it: mounts the app's dataVolume at dataMountPath and only that volume
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: movies
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config}
+            - {name: tmp, mountPath: /tmp}
+            - {name: media-movies, mountPath: /data}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-movies, persistentVolumeClaim: {claimName: media-movies}}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: takes both sub-path mounts from another data volume
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataVolume: movies
+      plex.libraryVolumes.movies: movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads, volume: movies}
+        - {mountPath: /movies, subPath: media/movies, volume: movies}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /downloads, subPath: downloads}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /movies, subPath: media/movies}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: adds a second whole volume with extraDataMounts, an extra category and a Plex library
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.dataMountPath: /data
+      sonarr.mediaSubPaths: []
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+        - {name: tv-anime-imported, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config}
+            - {name: tmp, mountPath: /tmp}
+            - {name: media, mountPath: /data}
+            - {name: media-anime, mountPath: /data-anime}
+      - equal:
+          path: spec.template.spec.volumes[0]
+          value: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value: {name: media-anime, persistentVolumeClaim: {claimName: media-anime}}
+  - it: mounts each category volume's downloads in qBittorrent
+    template: templates/qbittorrent/deployment.yaml
+    set: &cutover
+      dataVolumes.movies.existingClaim: media-movies
+      dataVolumes.anime.existingClaim: media-anime
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      sonarr.dataMountPath: /data
+      sonarr.mediaSubPaths: []
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+        - {name: tv-anime-imported, volume: anime, app: sonarr}
+      plex.libraryVolumes.movies: movies
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[1]
+          value: {name: media, mountPath: /downloads, subPath: downloads}
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[2]
+          value: {name: media-anime, mountPath: /downloads-anime, subPath: downloads}
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts[3]
+          value: {name: media-movies, mountPath: /downloads-movies, subPath: downloads}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-anime, persistentVolumeClaim: {claimName: media-anime}}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-movies, persistentVolumeClaim: {claimName: media-movies}}
+  - it: gives every category its volume's save and incomplete paths and pins manual mode
+    template: templates/qbittorrent/configmap.yaml
+    set: *cutover
+    asserts:
+      - equal:
+          path: data["categories.json"]
+          value: |
+            {
+              "lidarr": {
+                "download_path": "/downloads/temp",
+                "save_path": "/downloads"
+              },
+              "radarr": {
+                "download_path": "/downloads-movies/temp",
+                "save_path": "/downloads-movies"
+              },
+              "radarr-imported": {
+                "download_path": "/downloads-movies/temp",
+                "save_path": "/downloads-movies"
+              },
+              "tv-anime": {
+                "download_path": "/downloads-anime/temp",
+                "save_path": "/downloads-anime"
+              },
+              "tv-anime-imported": {
+                "download_path": "/downloads-anime/temp",
+                "save_path": "/downloads-anime"
+              },
+              "tv-sonarr": {
+                "download_path": "/downloads/temp",
+                "save_path": "/downloads"
+              },
+              "tv-sonarr-imported": {
+                "download_path": "/downloads/temp",
+                "save_path": "/downloads"
+              }
+            }
+      - matchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: (?m)^Session\\DisableAutoTMMByDefault=true$
+      - matchRegex:
+          path: data["qBittorrent.conf"]
+          pattern: (?m)^Session\\UseCategoryPathsInManualMode=true$
+  - it: mounts each Plex library from its volume at the same path
+    template: templates/plex/deployment.yaml
+    set:
+      <<: *cutover
+      plex.mediaReadOnly: true
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /movies, subPath: media/movies, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media, mountPath: /tv, subPath: media/tv, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-anime, mountPath: /anime, subPath: media/tv, readOnly: true}
+      - equal:
+          path: spec.template.spec.volumes[0]
+          value: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+      - equal:
+          path: spec.template.spec.volumes[1]
+          value: {name: media-anime, persistentVolumeClaim: {claimName: media-anime}}
+      - equal:
+          path: spec.template.spec.volumes[2]
+          value: {name: media-movies, persistentVolumeClaim: {claimName: media-movies}}
+  - it: renders Sonarr with library volumes and an extra data mount
+    template: templates/sonarr/deployment.yaml
+    set: *cutover
+    asserts:
+      - notFailedTemplate: {}
+  - it: accepts a gradual move that Plex sees through an extra library
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.mediaSubPaths: []
+      radarr.extraDataMounts:
+        - {volume: movies, mountPath: /data-movies}
+      qbittorrent.extraCategories:
+        - {name: radarr-new, volume: movies, app: radarr}
+      plex.extraLibraries:
+        - {mountPath: /movies-new, volume: movies, subPath: media/movies}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /data-movies}
+  - it: accepts Transmission while every app stays on media
+    template: templates/transmission/deployment.yaml
+    set:
+      transmission.enabled: true
+      dataVolumes.movies.existingClaim: media-movies
+    asserts:
+      - notFailedTemplate: {}
+  - it: accepts a shared-claim extraVolume while no data volume is defined
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.extraVolumes:
+        - {name: library, persistentVolumeClaim: {claimName: media-pvc}}
+    asserts:
+      - notFailedTemplate: {}
+  - it: accepts a qBittorrent extra mount below /downloads
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      qbittorrent.extraVolumes:
+        - {name: fast, emptyDir: {sizeLimit: 50Gi}}
+      qbittorrent.extraVolumeMounts:
+        - {name: fast, mountPath: /downloads/temp}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: fast, mountPath: /downloads/temp}
+  - it: quotes a numeric-looking claim name
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.films.existingClaim: "2024"
+      radarr.dataMountPath: /data
+      radarr.dataVolume: films
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: films
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-films, persistentVolumeClaim: {claimName: "2024"}}
+  - it: creates the shared claim under the name the pods use, with the extra labels merged
+    template: templates/shared-storage-pvc.yaml
+    set:
+      sharedStorage.existingClaim: ""
+      sharedStorage.labels:
+        velero.io/exclude-from-backup: "true"
+    asserts:
+      - equal:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-shared-storage
+      - equal:
+          path: metadata.labels["velero.io/exclude-from-backup"]
+          value: "true"
+      - equal:
+          path: metadata.labels["app.kubernetes.io/managed-by"]
+          value: Helm
+  - it: points the pods at the created shared claim
+    template: templates/sonarr/deployment.yaml
+    set:
+      sharedStorage.existingClaim: ""
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: kmm-k8s-mediamanager-shared-storage}}
+
+  # Guards. A values error fails the first template Helm renders: Sonarr's Deployment (reverse path order),
+  # or Transmission's once enabled.
+  - it: refuses an unknown data volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      radarr.dataVolume: films
+    asserts:
+      - failedTemplate:
+          errorPattern: 'radarr.dataVolume: unknown data volume "films" \(media or a dataVolumes key\)'
+  - it: refuses an unquoted numeric data volume reference
+    template: templates/sonarr/deployment.yaml
+    set:
+      radarr.dataVolume: 2024
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr.dataVolume: 2024 is not a string; quote the data volume name"
+  - it: refuses the reserved name media
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.media.existingClaim: other
+    asserts:
+      - failedTemplate:
+          errorPattern: "dataVolumes.media: the name must be a lowercase DNS label of at most 57 characters, not media"
+  - it: refuses a name that is no DNS label
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.Movies.existingClaim: media-movies
+    asserts:
+      - failedTemplate:
+          errorPattern: "dataVolumes.Movies: the name must be a lowercase DNS label"
+  - it: refuses a data volume without a claim
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.size: 1Ti
+    asserts:
+      - failedTemplate:
+          errorPattern: 'dataVolumes.movies.existingClaim is required \(a string\)'
+  - it: refuses a claim that is not a string
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: 2024
+    asserts:
+      - failedTemplate:
+          errorPattern: 'dataVolumes.movies.existingClaim is required \(a string\)'
+  - it: refuses the shared claim as a data volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-pvc
+    asserts:
+      - failedTemplate:
+          errorPattern: "dataVolumes.movies.existingClaim media-pvc is also the media volume"
+  - it: refuses one claim behind two data volumes
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-library
+      dataVolumes.movies.existingClaim: media-library
+    asserts:
+      - failedTemplate:
+          errorPattern: "dataVolumes.movies.existingClaim media-library is also the anime volume"
+  - it: refuses a dataVolume the app does not mount (no dataMountPath)
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataVolume: movies
+      plex.libraryVolumes.movies: movies
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr.dataVolume is movies, but no mount of radarr shows its downloads folder"
+  - it: refuses a library sub-path on a volume Plex does not show
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies, volume: movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr shows media/movies on volume movies, which no Plex mount shows"
+  - it: refuses a Plex library volume no app imports into
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr shows media/movies on volume movies, which no Plex mount shows"
+  - it: refuses an unknown Plex library
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      plex.libraryVolumes.anime: anime
+    asserts:
+      - failedTemplate:
+          errorPattern: "plex.libraryVolumes.anime: the libraries are movies, tv and music"
+  - it: refuses Transmission next to an app on another volume
+    template: templates/transmission/deployment.yaml
+    set:
+      transmission.enabled: true
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: movies
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr imports into a volume other than media, but Transmission only downloads to media"
+  - it: refuses a data volume claim in extraVolumes once data volumes are defined
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      sonarr.extraVolumes:
+        - {name: library, persistentVolumeClaim: {claimName: media-movies}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr.extraVolumes mounts claim media-movies, a data volume"
+  - it: refuses an extraVolumeMounts entry naming a data volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      sonarr.extraVolumeMounts:
+        - {name: media-movies, mountPath: /movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr.extraVolumeMounts names the data volume media-movies"
+  - it: refuses an extra data mount without a volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.extraDataMounts:
+        - {mountPath: /data-anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\] needs volume and mountPath'
+  - it: names a mistyped extra data mount volume as unknown
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anim, mountPath: /data-anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\].volume: unknown data volume "anim"'
+  - it: refuses an extra data mount without a download category on its volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\]: no qbittorrent.extraCategories entry of sonarr saves on volume anime'
+  - it: refuses nested data mounts
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.dataMountPath: /data
+      sonarr.mediaSubPaths: []
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data/anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.dataMountPath /data overlaps sonarr.extraDataMounts\[0\] /data/anime'
+  - it: refuses a sub-path mount inside an extra data mount
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /tv}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\] /tv overlaps mediaSubPaths mountPath /tv'
+  - it: refuses a category name twice
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraCategories:
+        - {name: radarr, volume: media, app: radarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\]: category radarr is already defined'
+  - it: refuses a category without a name
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraCategories:
+        - {volume: media, app: radarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\].name is required'
+  - it: refuses a category on an unknown volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraCategories:
+        - {name: films, volume: films, app: radarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent category films: unknown data volume "films"'
+  - it: refuses a category whose downloads no app imports
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\]: sonarr does not show the downloads folder of volume anime'
+  - it: refuses a qBittorrent extra mount shadowing /downloads once data volumes are defined
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads/}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumeMounts /downloads/ collides with a per-volume download mount"
+  - it: accepts a qBittorrent extra mount shadowing /downloads without data volumes
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      qbittorrent.extraVolumes:
+        - {name: x, emptyDir: {}}
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads/}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a qBittorrent extra mount at exactly /downloads
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumeMounts /downloads collides with a per-volume download mount"
+  - it: refuses a qBittorrent extra mount naming a data volume no category saves on
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      dataVolumes.music.existingClaim: media-music
+      qbittorrent.extraVolumeMounts:
+        - {name: media-music, mountPath: /music}
+    asserts:
+      - failedTemplate:
+          errorPattern: "names the data volume media-music, which no category saves on"
+  - it: accepts a qBittorrent extra mount of a volume a category saves on
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: movies
+      qbittorrent.extraVolumeMounts:
+        - {name: media-movies, mountPath: /library-movies, subPath: media/movies}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /library-movies, subPath: media/movies}
+  - it: refuses an extra data mount served only by another app's category
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: movies
+      sonarr.extraDataMounts:
+        - {volume: movies, mountPath: /data-movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\]: no qbittorrent.extraCategories entry of sonarr saves on volume movies'
+  - it: refuses an extra data mount of the app's own dataVolume
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.dataMountPath: /data
+      sonarr.mediaSubPaths: []
+      sonarr.extraDataMounts:
+        - {volume: media, mountPath: /data2}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\] mounts media, the app.s dataVolume: use dataMountPath'
+  - it: refuses a sub-path mount below a library folder that no Plex mount shows
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies}
+        - {mountPath: /movies-4k, subPath: media/movies/4k, volume: movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'radarr.mediaSubPaths\[2\] holds media/movies/4k on volume movies, which no Plex mount shows'
+  - it: accepts that sub-path mount once a Plex extra library shows it
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies}
+        - {mountPath: /movies-4k, subPath: media/movies/4k, volume: movies}
+      plex.extraLibraries:
+        - {mountPath: /movies-4k, volume: movies, subPath: media/movies/4k}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a parent sub-path mount that shows a library on a volume Plex does not show
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /tv, subPath: media/tv}
+        - {mountPath: /library-anime, subPath: media, volume: anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr shows media/tv on volume anime, which no Plex mount shows"
+  - it: refuses an extra Plex library on another volume than the imports
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      dataVolumes.other.existingClaim: media-other
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: other, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr shows media/tv on volume anime, which no Plex mount shows"
+  - it: accepts an extra Plex library at a parent folder of the imports
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime-all, volume: anime, subPath: media}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses Transmission next to an extra data mount
+    template: templates/transmission/deployment.yaml
+    set:
+      <<: *cutover
+      transmission.enabled: true
+      radarr.dataVolume: media
+      radarr.dataMountPath: ""
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies}
+      plex.libraryVolumes.movies: media
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr imports into a volume other than media, but Transmission only downloads to media"
+  - it: skips the download-category checks while qBittorrent is off
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.enabled: false
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - notFailedTemplate: {}
+  - it: quotes the shared claim name in Transmission
+    template: templates/transmission/deployment.yaml
+    set:
+      transmission.enabled: true
+      sharedStorage.existingClaim: "2024"
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: "2024"}}
+  - it: refuses a qBittorrent extra mount at or below a data volume's download path
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads-movies/temp}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumeMounts /downloads-movies/temp collides with a per-volume download mount"
+  - it: refuses an extra Plex library inside a library mount
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {mountPath: /tv/anime, volume: media, subPath: media/anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\] mountPath /tv/anime overlaps the library mount /tv'
+  - it: refuses two overlapping extra Plex libraries
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: media, subPath: media/anime}
+        - {mountPath: /anime/films, volume: media, subPath: media/anime-films}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[1\] mountPath /anime/films overlaps the library mount /anime'
+  - it: refuses an incomplete extra Plex library
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: media}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\] needs mountPath, volume and subPath'
+
+  # Round-3 coverage: each test pins a guard condition that mutation testing found unpinned.
+  - it: accepts a library sub-path mount below the library folder on the shared volume
+    template: templates/radarr/deployment.yaml
+    set:
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies}
+        - {mountPath: /movies-4k, subPath: media/movies/4k}
+    asserts:
+      - notFailedTemplate: {}
+  - it: accepts library sub-path mounts below the folder on the library's data volume
+    template: templates/radarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataVolume: movies
+      plex.libraryVolumes.movies: movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads, volume: movies}
+        - {mountPath: /movies, subPath: media/movies, volume: movies}
+        - {mountPath: /movies-4k, subPath: media/movies/4k, volume: movies}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a below-folder mount whose only matching extra library is on another volume
+    template: templates/sonarr/deployment.yaml
+    set: &below
+      dataVolumes.movies.existingClaim: media-movies
+      dataVolumes.other.existingClaim: media-other
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /movies, subPath: media/movies}
+        - {mountPath: /movies-4k, subPath: media/movies/4k, volume: movies}
+      plex.extraLibraries:
+        - {mountPath: /movies-4k, volume: other, subPath: media/movies/4k}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'radarr.mediaSubPaths\[2\] holds media/movies/4k on volume movies, which no Plex mount shows'
+  - it: accepts a below-folder mount that an extra library shows from a parent folder
+    template: templates/radarr/deployment.yaml
+    set:
+      <<: *below
+      plex.extraLibraries:
+        - {mountPath: /movies-all, volume: movies, subPath: media/movies}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a below-folder mount when the extra library on its volume shows another folder
+    template: templates/sonarr/deployment.yaml
+    set:
+      <<: *below
+      plex.extraLibraries:
+        - {mountPath: /movies-x, volume: movies, subPath: media/movies/other}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'radarr.mediaSubPaths\[2\] holds media/movies/4k on volume movies, which no Plex mount shows'
+  - it: refuses imports on a volume whose extra library shows another folder
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/music}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr shows media/tv on volume anime, which no Plex mount shows"
+  - it: refuses an extra Plex library that contains an earlier one
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {mountPath: /anime/films, volume: media, subPath: media/anime-films}
+        - {mountPath: /anime, volume: media, subPath: media/anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[1\] mountPath /anime overlaps the library mount /anime/films'
+  - it: refuses an extra data mount that contains the data mount
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.dataMountPath: /data/media
+      sonarr.mediaSubPaths: []
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.dataMountPath /data/media overlaps sonarr.extraDataMounts\[0\] /data'
+  - it: keeps media in Plex for its own extraVolumeMounts when every library is on a data volume
+    template: templates/plex/deployment.yaml
+    set: &all-libraries
+      dataVolumes.movies.existingClaim: media-movies
+      dataVolumes.tv.existingClaim: media-tv
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      sonarr.dataMountPath: /data
+      sonarr.dataVolume: tv
+      sonarr.mediaSubPaths: []
+      lidarr.enabled: false
+      plex.libraryVolumes: {movies: movies, tv: tv, music: movies}
+      plex.extraVolumeMounts:
+        - {name: media, mountPath: /extra, subPath: misc}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: refuses a data volume name in Plex's extraVolumeMounts
+    template: templates/plex/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      plex.extraVolumeMounts:
+        - {name: media-movies, mountPath: /x}
+    asserts:
+      - failedTemplate:
+          errorPattern: "plex.extraVolumeMounts names the data volume media-movies"
+  - it: gives Radarr no anime volume in the cutover layout
+    template: templates/radarr/deployment.yaml
+    set: *cutover
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media-anime, persistentVolumeClaim: {claimName: media-anime}}
+  - it: gives Sonarr no movies volume in the cutover layout
+    template: templates/sonarr/deployment.yaml
+    set: *cutover
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media-movies, persistentVolumeClaim: {claimName: media-movies}}
+  - it: gives Prowlarr no data volume in the cutover layout
+    template: templates/prowlarr/deployment.yaml
+    set: *cutover
+    asserts:
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media-movies, persistentVolumeClaim: {claimName: media-movies}}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+  - it: refuses an unknown extra Plex library volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: films, subPath: media/tv}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\].volume: unknown data volume "films"'
+  - it: refuses an extra mount of the app's own dataVolume even with a category on it
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.extraDataMounts:
+        - {volume: media, mountPath: /data2}
+      qbittorrent.extraCategories:
+        - {name: tv-extra, volume: media, app: sonarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr.extraDataMounts\\[0\\] mounts media, the app.s dataVolume: use dataMountPath"
+  - it: refuses two extra data mounts of one volume
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime, mountPath: /data-anime}
+        - {volume: anime, mountPath: /data-anime2}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\] and \[1\] both mount anime'
+  - it: refuses an extra category without its app
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraCategories:
+        - {name: tv-extra, volume: media}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\].app must be sonarr, radarr or lidarr'
+  - it: refuses an extra category of a disabled app
+    template: templates/sonarr/deployment.yaml
+    set:
+      lidarr.enabled: false
+      qbittorrent.extraCategories:
+        - {name: music-extra, volume: media, app: lidarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\].app lidarr is not enabled'
+  - it: treats a sub-path entry without subPath as a whole-volume mount
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /tv, subPath: media/tv}
+        - {mountPath: /library-anime, volume: anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: "sonarr shows media/tv on volume anime, which no Plex mount shows"
+  - it: accepts a whole-volume sub-path entry that Plex and a category cover
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: downloads}
+        - {mountPath: /tv, subPath: media/tv}
+        - {mountPath: /library-anime, volume: anime}
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+      plex.extraLibraries:
+        - {mountPath: /anime, volume: anime, subPath: media/tv}
+    asserts:
+      - notFailedTemplate: {}
+  - it: counts an app's own extraVolumeMounts naming media in the Plex check
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      plex.libraryVolumes.movies: movies
+      radarr.extraVolumeMounts:
+        - {name: media, mountPath: /old-movies, subPath: media/movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: "radarr shows media/movies on volume media, which no Plex mount shows"
+  # Enabled-component gates: a disabled component's values are not checked.
+  - it: skips the importer checks of a disabled app
+    template: templates/sonarr/deployment.yaml
+    set:
+      radarr.enabled: false
+      radarr.dataVolume: films
+    asserts:
+      - notFailedTemplate: {}
+  - it: leaves a disabled app's categories out of categories.json
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      radarr.enabled: false
+    asserts:
+      - notMatchRegex:
+          path: data["categories.json"]
+          pattern: '"radarr'
+  - it: skips the extraVolumes claim check of a disabled component
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      tautulli.extraVolumes:
+        - {name: library, persistentVolumeClaim: {claimName: media-pvc}}
+    asserts:
+      - notFailedTemplate: {}
+  - it: skips the downloads-folder check while qBittorrent is off
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.enabled: false
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataVolume: movies
+    asserts:
+      - notFailedTemplate: {}
+  - it: skips the extra-category checks while qBittorrent is off
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.enabled: false
+      dataVolumes.anime.existingClaim: media-anime
+      qbittorrent.extraCategories:
+        - {name: tv-anime, volume: anime, app: sonarr}
+    asserts:
+      - notFailedTemplate: {}
+  - it: skips the Plex checks while Plex is off
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.enabled: false
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+    asserts:
+      - notFailedTemplate: {}
+  - it: skips the qBittorrent extra-mount check while qBittorrent is off
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.enabled: false
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads}
+    asserts:
+      - notFailedTemplate: {}
+  - it: refuses a data volume claim in Plex's extraVolumes
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      plex.extraVolumes:
+        - {name: library, persistentVolumeClaim: {claimName: media-movies}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "plex.extraVolumes mounts claim media-movies, a data volume"
+  - it: refuses a data volume claim in qBittorrent's extraVolumes
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      qbittorrent.extraVolumes:
+        - {name: library, persistentVolumeClaim: {claimName: media-movies}}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumes mounts claim media-movies, a data volume"
+  # Input shapes.
+  - it: refuses a data volume name longer than 57 characters
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.a1234567890123456789012345678901234567890123456789012345678.existingClaim: x
+    asserts:
+      - failedTemplate:
+          errorPattern: "the name must be a lowercase DNS label of at most 57 characters"
+  - it: refuses a data volume given as a bare claim name
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies: media-movies
+    asserts:
+      - failedTemplate:
+          errorPattern: 'dataVolumes.movies.existingClaim is required \(a string\)'
+  - it: refuses an empty claim name
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: 'dataVolumes.movies.existingClaim is required \(a string\)'
+  - it: refuses a category name that is not a string
+    template: templates/sonarr/deployment.yaml
+    set:
+      qbittorrent.extraCategories:
+        - {name: 5, volume: media, app: radarr}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'qbittorrent.extraCategories\[0\].name is required \(a string\)'
+  - it: refuses an extra data mount without mountPath
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.anime.existingClaim: media-anime
+      sonarr.extraDataMounts:
+        - {volume: anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'sonarr.extraDataMounts\[0\] needs volume and mountPath'
+  - it: refuses an extra Plex library without mountPath
+    template: templates/sonarr/deployment.yaml
+    set:
+      plex.extraLibraries:
+        - {volume: media, subPath: media/anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\] needs mountPath, volume and subPath'
+  - it: refuses a qBittorrent extra mount at exactly a data volume's download path
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads-movies}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumeMounts /downloads-movies collides with a per-volume download mount"
+  # Trailing slashes and custom sub-paths.
+  - it: reads sub-paths and mount paths with trailing slashes
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataVolume: movies
+      plex.libraryVolumes.movies: movies
+      radarr.mediaSubPaths:
+        - {mountPath: /downloads/, subPath: downloads/, volume: movies}
+        - {mountPath: /movies/, subPath: media/movies/, volume: movies}
+      plex.extraLibraries:
+        - {mountPath: /tv/, volume: media, subPath: media/anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\] mountPath /tv/ overlaps the library mount /tv'
+  - it: follows custom sharedStorage sub-paths on data volumes
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      sharedStorage.subPaths: {tv: lib/tv, movies: lib/films, music: lib/music, downloads: dl}
+      lidarr.enabled: false
+      dataVolumes.movies.existingClaim: media-movies
+      radarr.dataMountPath: /data
+      radarr.dataVolume: movies
+      radarr.mediaSubPaths: []
+      sonarr.mediaSubPaths:
+        - {mountPath: /downloads, subPath: dl}
+        - {mountPath: /tv, subPath: lib/tv}
+      plex.libraryVolumes.movies: movies
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-movies, mountPath: /downloads-movies, subPath: dl}
+  # Single-component installs still run the checks.
+  - it: refuses a qBittorrent extra mount at /downloads in a qBittorrent-only install
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      sonarr.enabled: false
+      radarr.enabled: false
+      lidarr.enabled: false
+      prowlarr.enabled: false
+      plex.enabled: false
+      transmission.enabled: false
+      qbittorrent.extraVolumeMounts:
+        - {name: x, mountPath: /downloads}
+    asserts:
+      - failedTemplate:
+          errorPattern: "qbittorrent.extraVolumeMounts /downloads collides with a per-volume download mount"
+  - it: refuses an extra library at /tv in a Plex-only install
+    template: templates/plex/deployment.yaml
+    set:
+      sonarr.enabled: false
+      radarr.enabled: false
+      lidarr.enabled: false
+      prowlarr.enabled: false
+      qbittorrent.enabled: false
+      transmission.enabled: false
+      plex.extraLibraries:
+        - {mountPath: /tv, volume: media, subPath: media/anime}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'plex.extraLibraries\[0\] mountPath /tv overlaps the library mount /tv'
+  - it: renders Lidarr with library volumes
+    template: templates/lidarr/deployment.yaml
+    set:
+      <<: *cutover
+      lidarr.enabled: true
+    asserts:
+      - notFailedTemplate: {}

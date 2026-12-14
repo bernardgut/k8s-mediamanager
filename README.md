@@ -238,7 +238,8 @@ end-to-end TLS via `*.plex.direct`, and browser users get TLS at the gateway.
 
 ## Plex: read-only media
 
-`plex.mediaReadOnly: true` mounts `/tv`, `/movies` and `/music` read-only.
+`plex.mediaReadOnly: true` mounts `/tv`, `/movies`, `/music` and the
+`plex.extraLibraries` read-only.
 Deleting media from the Plex UI then fails; set
 `plex.preferences.allowMediaDeletion: "0"` to remove the option. Optimized
 versions stored in the library folders cannot be created either.
@@ -280,8 +281,10 @@ limit. Queued torrents accrue no seeding time, so only the inactive limit stops
 them.
 
 Categories follow the enabled apps: `radarr` and `radarr-imported`, `tv-sonarr`
-and `tv-sonarr-imported`, `lidarr`. Use the same names for the download-client
-categories in each app.
+and `tv-sonarr-imported`, `lidarr`; `qbittorrent.extraCategories` adds more. Use
+the same names for the download-client categories in each app. With library
+volumes, each per-app category saves on its app's volume and an extra category on
+its `volume` (see Library volumes).
 
 ## \*arr apps: shutdown and startup
 
@@ -326,6 +329,99 @@ sub-paths, keeping the old mounts until the last step:
 6. Remove the old root folders, then set `mediaSubPaths: []`.
 
 The download client and Plex keep their own mounts.
+
+## Library volumes (`dataVolumes`)
+
+A data volume is `media` (the `sharedStorage` claim) or a `dataVolumes` key. `media` holds every library by default.
+`dataVolumes` adds library volumes, each an existing claim laid out like `sharedStorage.subPaths` (by default
+`media/<library>` and `downloads/`, plus the app's recycle bin), so a large library can live on its own volume, node
+or pool while imports stay hardlinks:
+
+```yaml
+dataVolumes:
+  movies:
+    existingClaim: media-movies
+radarr:
+  dataMountPath: /data
+  dataVolume: movies
+  mediaSubPaths: []
+plex:
+  libraryVolumes:
+    movies: movies
+```
+
+| Value | Effect |
+|---|---|
+| `dataVolumes.<name>.existingClaim` | a library volume; pods mount it as `media-<name>` |
+| `<app>.dataVolume` (sonarr, radarr, lidarr) | the volume at `dataMountPath` and of the app's qBittorrent categories (default `media`) |
+| `<app>.extraDataMounts` | more whole volumes, e.g. `[{volume: anime, mountPath: /data-anime}]` for a second root folder |
+| `<app>.mediaSubPaths[].volume` | the volume of a sub-path mount (default `media`) |
+| `plex.libraryVolumes.<movies\|tv\|music>` | the volume behind `/movies`, `/tv`, `/music`; the paths do not change |
+| `plex.extraLibraries` | more library mounts, e.g. `[{mountPath: /anime, volume: anime, subPath: media/tv}]`, added to a library as a second folder |
+| `qbittorrent.extraCategories` | more categories, each with its volume and the app whose download client uses it, e.g. `[{name: tv-anime, volume: anime, app: sonarr}, {name: tv-anime-imported, volume: anime, app: sonarr}]` |
+
+qBittorrent mounts the `sharedStorage.subPaths.downloads` folder of every data volume a category saves on:
+`/downloads` for `media`, `/downloads-<name>` for the others. Once `dataVolumes` is non-empty, every per-app
+category saves on its app's `dataVolume` and an extra category on its `volume`, with explicit paths (save path
+`/downloads-<name>`, incomplete files in `/downloads-<name>/temp`), and the chart sets
+`Session\UseCategoryPathsInManualMode` and `Session\DisableAutoTMMByDefault`, so a torrent downloads, completes and
+is imported inside one volume. Torrents keep their save path; one in Automatic Torrent Management would be moved to
+its category's new path, so switch such torrents to manual mode first. Give a second download client both of its
+categories: the managed `categories.json` drops a category created at runtime at the next restart.
+
+The chart refuses values that would break this:
+
+- an unknown volume, or a volume reference that is not a quoted string;
+- a library an app imports into, whole or as a sub-path mount below the library folder (a sub-path entry without
+  `subPath` mounts its whole volume), on a volume no Plex mount shows (`plex.libraryVolumes` or `plex.extraLibraries`);
+- an extra data mount of the app's own `dataVolume`, or of one volume twice; an extra category without an enabled
+  `app`;
+- nested data mounts, a Plex extra library overlapping another library mount, a category name used twice, one claim
+  behind two data volumes;
+- in qBittorrent, an extra mount at exactly `/downloads`;
+- in an app's or Plex's `extraVolumeMounts`, a `media-<name>` entry that the pod's own `extraVolumes` do not define
+  (`media` itself keeps the shared volume and counts as a mount of it).
+
+Once `dataVolumes` is non-empty, it also refuses:
+
+- an app that cannot see the downloads folder of its `dataVolume` (one of its mounts must contain it, usually
+  `dataMountPath`), an extra data mount without an extra category of that app on its volume (another app's category
+  would import by copy), and an extra category whose app does not see its downloads folder; these three only while
+  qBittorrent is enabled;
+- in qBittorrent, an extra mount at `/downloads/` or at or below `/downloads-<name>` of a `dataVolumes` key, or one
+  naming a data volume no category saves on;
+- Transmission next to an app on another volume (it only downloads to `media`), and a `dataVolumes` claim or the
+  shared claim in an enabled component's `extraVolumes`.
+
+In each app: a root folder under the volume's mount (`/data/media/movies`), a remote path mapping from the category
+path to the app's mount (`/downloads-movies/` → `/data/downloads/`), and the recycle bin on the same volume. An app
+has one recycle bin: with an extra data mount, the files it deletes or replaces on the other volume are copied into
+the bin's volume. For an extra data mount, add a second download client whose categories save on that volume, tagged
+so that only the series in that root folder use it, and enable and disable the two clients together: an app only
+considers enabled clients and sends a tagged series to an untagged one when no client with its tag is enabled, which
+makes the import a cross-volume copy. Tagging the first client too (for example through an auto-tagging rule for every
+series outside the extra root folder) makes such a grab fail instead.
+
+A `ReadWriteOnce` claim attaches to one node at a time: every pod that mounts it (the app, qBittorrent, Plex) must
+run on that node, held there by its `nodeSelector` or by a config volume bound to that node.
+
+To move an existing library:
+
+1. Optionally copy `media/<library>` and its recycle bin to the new volume at the same relative paths while the app
+   still runs.
+2. Stop the app's grabs (disable its download clients) and turn off its recycle-bin cleanup until the old copy is
+   deleted.
+3. Empty the app's qBittorrent categories, checked in qBittorrent itself (a disabled client empties the app's queue):
+   import or remove every torrent, since one left in the old downloads folder is unreachable after the mapping change.
+4. Stop the app, copy again with deletion of extras inside those folders (for example `rsync --delete`), and verify
+   the copy.
+5. Set the values above and upgrade, update the remote path mapping, and check the app's library (no missing files)
+   and Plex.
+6. Enable the download clients again, delete the old copy, and restore the recycle-bin cleanup.
+
+Upgrading to 2.10.0: a pod with no media mount (by default Prowlarr) no longer mounts the shared claim; with
+`sharedStorage.existingClaim` empty, the pods use the claim the chart creates; `sharedStorage.labels` merge into the
+claim's labels.
 
 ## Cleanuparr
 

@@ -55,12 +55,17 @@ sharedStorage:
   storageClassName: ""
   existingClaim: "media-pvc"
   selector: {}
-  # Sub-paths within the shared volume for media libraries
+  # Library and downloads sub-paths, the same on sharedStorage and on every dataVolumes volume
   subPaths:
     tv: media/tv
     movies: media/movies
     music: media/music
     downloads: downloads
+
+# More library volumes next to sharedStorage ("media"), each an existing claim laid out like sharedStorage.subPaths,
+# e.g. {movies: {existingClaim: media-movies}}; an app hardlinks imports inside the volume its dataMountPath mounts,
+# and qBittorrent mounts the downloads of each volume a category saves on (README "Library volumes").
+dataVolumes: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Gateway API configuration (replaces legacy Ingress)
@@ -150,8 +155,12 @@ plex:
     medium: ""
     sizeLimit: "14Gi"
 
-  # Read-only /tv, /movies and /music: deleting media from the Plex UI then fails.
+  # Read-only library mounts: deleting media from the Plex UI then fails.
   mediaReadOnly: false
+  # Volume behind /movies, /tv, /music (media or a dataVolumes key): the one holding the importing app's library.
+  libraryVolumes: {}
+  # More library mounts, e.g. [{mountPath: /anime, volume: anime, subPath: media/tv}], added to a library as a folder.
+  extraLibraries: []
 
   extraVolumes: []
   extraVolumeMounts: []
@@ -334,15 +343,19 @@ radarr:
   ffprobe:
     enabled: false
 
-  # sharedStorage sub-paths, one mount each; imports from one into another are never hardlinks.
+  # Sub-path mounts (volume: default media), one mount each; imports across them are never hardlinks.
   mediaSubPaths:
     - mountPath: /downloads
       subPath: downloads
     - mountPath: /movies
       subPath: media/movies
-  # Whole sharedStorage volume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
+  # Whole dataVolume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
   # WARNING: while mediaSubPaths also mounts these folders, an app-side file move deletes the files (README).
   dataMountPath: ""
+  # The volume at dataMountPath and of this app's qBittorrent categories: media or a dataVolumes key.
+  dataVolume: media
+  # More whole volumes, e.g. [{volume: anime, mountPath: /data-anime}]; each needs an extraCategories entry of the app.
+  extraDataMounts: []
 
   metrics:
     enabled: true
@@ -407,15 +420,19 @@ sonarr:
   ffprobe:
     enabled: false
 
-  # sharedStorage sub-paths, one mount each; imports from one into another are never hardlinks.
+  # Sub-path mounts (volume: default media), one mount each; imports across them are never hardlinks.
   mediaSubPaths:
     - mountPath: /downloads
       subPath: downloads
     - mountPath: /tv
       subPath: media/tv
-  # Whole sharedStorage volume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
+  # Whole dataVolume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
   # WARNING: while mediaSubPaths also mounts these folders, an app-side file move deletes the files (README).
   dataMountPath: ""
+  # The volume at dataMountPath and of this app's qBittorrent categories: media or a dataVolumes key.
+  dataVolume: media
+  # More whole volumes, e.g. [{volume: anime, mountPath: /data-anime}]; each needs an extraCategories entry of the app.
+  extraDataMounts: []
 
   metrics:
     enabled: true
@@ -476,15 +493,19 @@ lidarr:
   # Above the .NET host shutdown timeout (up to 30 s), so the app exits before SIGKILL.
   terminationGracePeriodSeconds: 120
 
-  # sharedStorage sub-paths, one mount each; imports from one into another are never hardlinks.
+  # Sub-path mounts (volume: default media), one mount each; imports across them are never hardlinks.
   mediaSubPaths:
     - mountPath: /downloads
       subPath: downloads
     - mountPath: /music
       subPath: media/music
-  # Whole sharedStorage volume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
+  # Whole dataVolume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
   # WARNING: while mediaSubPaths also mounts these folders, an app-side file move deletes the files (README).
   dataMountPath: ""
+  # The volume at dataMountPath and of this app's qBittorrent categories: media or a dataVolumes key.
+  dataVolume: media
+  # More whole volumes, e.g. [{volume: anime, mountPath: /data-anime}]; each needs an extraCategories entry of the app.
+  extraDataMounts: []
 
   metrics:
     enabled: true
@@ -617,6 +638,9 @@ qbittorrent:
       ratio: 2
       seedingMinutes: 4320
       inactiveSeedingMinutes: 1440
+
+  # More categories, e.g. [{name: tv-anime, volume: anime, app: sonarr}]; app: the app whose client uses it.
+  extraCategories: []
 
   persistence:
     existingClaim: ""
