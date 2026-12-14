@@ -5,13 +5,18 @@
 {{- if and $ver (semverCompare "<5.3.0" $ver) }}
 {{- fail (printf "qbittorrent.image.tag %s: the managed qBittorrent.conf uses the 5.3 settings layout ([WebUI], MigrationVersion 12)" $tag) }}
 {{- end }}
-{{- /* Category names must match the download-client categories set in each *arr app. */}}
-{{- $categories := list }}
-{{- if .Values.radarr.enabled }}{{ $categories = concat $categories (list "radarr" "radarr-imported") }}{{ end }}
-{{- if .Values.sonarr.enabled }}{{ $categories = concat $categories (list "tv-sonarr" "tv-sonarr-imported") }}{{ end }}
-{{- if .Values.lidarr.enabled }}{{ $categories = append $categories "lidarr" }}{{ end }}
+{{- /* Category names must match the download-client categories set in each *arr app. With data volumes,
+each category saves and downloads on its own volume, so the completion move and the import stay inside it. */}}
+{{- $perVolume := not (empty .Values.dataVolumes) }}
 {{- $categoriesJson := dict }}
-{{- range $categories }}{{ $_ := set $categoriesJson . (dict "save_path" "") }}{{ end }}
+{{- range (include "k8s-mediamanager.qbittorrent.categories" . | fromJsonArray) }}
+{{- if $perVolume }}
+{{- $mount := include "k8s-mediamanager.downloadsMountPath" .volume }}
+{{- $_ := set $categoriesJson .name (dict "save_path" $mount "download_path" (printf "%s/temp" $mount)) }}
+{{- else }}
+{{- $_ := set $categoriesJson .name (dict "save_path" "") }}
+{{- end }}
+{{- end }}
 {{- $shareLimits := .Values.qbittorrent.config.shareLimits }}
 {{- $peerDiscovery := .Values.qbittorrent.config.peerDiscovery }}
 apiVersion: v1
@@ -38,6 +43,12 @@ data:
     Session\DefaultSavePath=/downloads
     Session\TempPath=/downloads/temp
     Session\TempPathEnabled=true
+    {{- if $perVolume }}
+    {{- /* WARNING: with automatic mode as the default, new torrents would move whenever a category path changes. */}}
+    Session\DisableAutoTMMByDefault=true
+    {{- /* WARNING: without it, new manual-mode torrents save to /downloads, off their category's volume. */}}
+    Session\UseCategoryPathsInManualMode=true
+    {{- end }}
     Session\Port={{ .Values.qbittorrent.service.peer.port }}
     {{- /* WARNING: enum settings take the enum NAME; a number is silently ignored and the default applies. */}}
     Session\DiskIOType=Default

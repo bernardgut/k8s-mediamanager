@@ -96,9 +96,19 @@ spec:
           volumeMounts:
             - name: config
               mountPath: /config
-            - name: media
-              mountPath: /downloads
-              subPath: {{ .Values.sharedStorage.subPaths.downloads | quote }}
+            {{- include "k8s-mediamanager.validateDataVolumes" . }}
+            {{- $downloadVolumes := include "k8s-mediamanager.qbittorrent.downloadVolumes" . | fromJsonArray }}
+            {{- range (.Values.qbittorrent.extraVolumeMounts | default list) }}
+            {{- $name := toString .name }}
+            {{- if and (hasPrefix "media-" $name) (hasKey ($.Values.dataVolumes | default dict) (trimPrefix "media-" $name)) (not (has (trimPrefix "media-" $name) $downloadVolumes)) }}
+            {{- fail (printf "qbittorrent.extraVolumeMounts names the data volume %s, which no category saves on (qbittorrent.extraCategories)" $name) }}
+            {{- end }}
+            {{- end }}
+            {{- range $downloadVolumes }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" . "where" "qbittorrent") }}
+              mountPath: {{ include "k8s-mediamanager.downloadsMountPath" . }}
+              subPath: {{ $.Values.sharedStorage.subPaths.downloads | quote }}
+            {{- end }}
             {{- if .Values.qbittorrent.cache.enabled }}
             - name: cache
               mountPath: /cache
@@ -157,9 +167,9 @@ spec:
         - name: config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "qbittorrent" "persistence" .Values.qbittorrent.persistence) }}
-        - name: media
-          persistentVolumeClaim:
-            claimName: {{ .Values.sharedStorage.existingClaim }}
+        {{- with include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" $downloadVolumes) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         {{- if .Values.qbittorrent.cache.enabled }}
         - name: cache
           persistentVolumeClaim:

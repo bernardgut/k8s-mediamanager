@@ -85,6 +85,334 @@ Create the name of the service account to use
 {{- end }}
 
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* Data volumes: "media" is sharedStorage; each dataVolumes key is one more   */}}
+{{/* library volume laid out like sharedStorage.subPaths                       */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.sharedClaimName" -}}
+{{- .Values.sharedStorage.existingClaim | default (printf "%s-shared-storage" (include "k8s-mediamanager.fullname" .)) -}}
+{{- end }}
+
+{{/* A data volume reference as a name: unset or "" is media; anything but a string fails. Accepts: .volume, .where */}}
+{{- define "k8s-mediamanager.volumeRef" -}}
+{{- if or (kindIs "invalid" .volume) (and (kindIs "string" .volume) (eq .volume "")) -}}
+media
+{{- else if kindIs "string" .volume -}}
+{{- .volume -}}
+{{- else -}}
+{{- fail (printf "%s: %v is not a string; quote the data volume name" .where .volume) -}}
+{{- end -}}
+{{- end }}
+
+{{/* Pod volume name of a data volume; fails on an unknown one. Accepts: .context, .volume, .where */}}
+{{- define "k8s-mediamanager.dataVolumeName" -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" . -}}
+{{- if eq $volume "media" -}}
+media
+{{- else if hasKey (.context.Values.dataVolumes | default dict) $volume -}}
+media-{{ $volume }}
+{{- else -}}
+{{- fail (printf "%s: unknown data volume %q (media or a dataVolumes key)" .where $volume) -}}
+{{- end -}}
+{{- end }}
+
+{{/* Pod volumes for the data volumes in .volumes (a list of names), media first. Accepts: .context, .volumes */}}
+{{- define "k8s-mediamanager.dataVolumeSources" -}}
+{{- if has "media" .volumes }}
+- name: media
+  persistentVolumeClaim:
+    claimName: {{ include "k8s-mediamanager.sharedClaimName" .context | quote }}
+{{- end }}
+{{- range $name, $volume := (.context.Values.dataVolumes | default dict) }}
+{{- if has $name $.volumes }}
+- name: media-{{ $name }}
+  persistentVolumeClaim:
+    claimName: {{ $volume.existingClaim | quote }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/* The data volumes a pod's own extraVolumeMounts use, as a JSON list ("media" keeps the shared volume); a mount   */}}
+{{/* naming media-<key> fails, since data volumes are mounted through the chart. Accepts: .context, .mounts,         */}}
+{{/* .volumes (the pod's extra volumes), .where, .hint                                                               */}}
+{{- define "k8s-mediamanager.extraMountVolumes" -}}
+{{- $own := list -}}
+{{- range (.volumes | default list) }}{{ $own = append $own .name }}{{ end -}}
+{{- $out := list -}}
+{{- range (.mounts | default list) -}}
+{{- $name := toString .name -}}
+{{- if and (eq $name "media") (not (has "media" $own)) -}}
+{{- $out = append $out "media" -}}
+{{- else if and (hasPrefix "media-" $name) (not (has $name $own)) (hasKey ($.context.Values.dataVolumes | default dict) (trimPrefix "media-" $name)) -}}
+{{- fail (printf "%s.extraVolumeMounts names the data volume %s: %s" $.where $name $.hint) -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* qBittorrent mount of a data volume's downloads folder */}}
+{{- define "k8s-mediamanager.downloadsMountPath" -}}
+{{- if eq . "media" }}/downloads{{ else }}/downloads-{{ . }}{{ end -}}
+{{- end }}
+
+{{/* A mount's sub-path without a trailing slash; an absent or empty one mounts the whole volume ("") */}}
+{{- define "k8s-mediamanager.subPath" -}}
+{{- if not (kindIs "invalid" .) }}{{ trimSuffix "/" (toString .) }}{{ end -}}
+{{- end }}
+
+{{/* "true" when two mount paths are equal or one contains the other. Accepts: .a, .b */}}
+{{- define "k8s-mediamanager.pathsOverlap" -}}
+{{- $a := trimSuffix "/" .a -}}
+{{- $b := trimSuffix "/" .b -}}
+{{- if or (eq $a $b) (hasPrefix (printf "%s/" $a) $b) (hasPrefix (printf "%s/" $b) $a) }}true{{ end -}}
+{{- end }}
+
+{{/* Volumes on which an app's data mounts show .folder (a sharedStorage sub-path), as a JSON list: a whole-volume  */}}
+{{/* mount shows every folder, a sub-path mount its own folder and the ones below it. Accepts: .app, .values, .folder */}}
+{{- define "k8s-mediamanager.volumesShowing" -}}
+{{- $folder := trimSuffix "/" .folder -}}
+{{- $mounts := list -}}
+{{- if .values.dataMountPath -}}
+{{- $mounts = append $mounts (dict "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" .values.dataVolume "where" (printf "%s.dataVolume" .app))) "subPath" "") -}}
+{{- end -}}
+{{- range $i, $mount := (.values.extraDataMounts | default list) -}}
+{{- $mounts = append $mounts (dict "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.extraDataMounts[%d].volume" $.app $i))) "subPath" "") -}}
+{{- end -}}
+{{- range $i, $mount := (.values.mediaSubPaths | default list) -}}
+{{- $mounts = append $mounts (dict "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.mediaSubPaths[%d].volume" $.app $i))) "subPath" (include "k8s-mediamanager.subPath" $mount.subPath)) -}}
+{{- end -}}
+{{- $own := list -}}
+{{- range (.values.extraVolumes | default list) }}{{ $own = append $own .name }}{{ end -}}
+{{- range (.values.extraVolumeMounts | default list) -}}
+{{- if and (eq (toString .name) "media") (not (has "media" $own)) -}}
+{{- $mounts = append $mounts (dict "volume" "media" "subPath" (include "k8s-mediamanager.subPath" .subPath)) -}}
+{{- end -}}
+{{- end -}}
+{{- $out := list -}}
+{{- range $mounts -}}
+{{- if and (or (eq .subPath "") (eq .subPath $folder) (hasPrefix (printf "%s/" .subPath) $folder)) (not (has .volume $out)) -}}
+{{- $out = append $out .volume -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* qBittorrent categories as a JSON list of {name, volume}: each *arr category saves on its app's dataVolume, */}}
+{{/* plus qbittorrent.extraCategories                                                                          */}}
+{{- define "k8s-mediamanager.qbittorrent.categories" -}}
+{{- $v := .Values -}}
+{{- $out := list -}}
+{{- range list (list "radarr" "radarr") (list "radarr" "radarr-imported") (list "sonarr" "tv-sonarr") (list "sonarr" "tv-sonarr-imported") (list "lidarr" "lidarr") -}}
+{{- $app := index $v (index . 0) -}}
+{{- if $app.enabled -}}
+{{- $out = append $out (dict "name" (index . 1) "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $app.dataVolume "where" (printf "%s.dataVolume" (index . 0))))) -}}
+{{- end -}}
+{{- end -}}
+{{- range $i, $category := ($v.qbittorrent.extraCategories | default list) -}}
+{{- if not (and (kindIs "string" $category.name) $category.name) -}}
+{{- fail (printf "qbittorrent.extraCategories[%d].name is required (a string)" $i) -}}
+{{- end -}}
+{{- range $out -}}
+{{- if eq .name $category.name -}}
+{{- fail (printf "qbittorrent.extraCategories[%d]: category %s is already defined" $i $category.name) -}}
+{{- end -}}
+{{- end -}}
+{{- $out = append $out (dict "name" $category.name "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $category.volume "where" (printf "qbittorrent.extraCategories[%d].volume" $i)))) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* Data volumes qBittorrent mounts the downloads folder of, as a JSON list: media first, then each category volume */}}
+{{- define "k8s-mediamanager.qbittorrent.downloadVolumes" -}}
+{{- $used := list "media" -}}
+{{- range (include "k8s-mediamanager.qbittorrent.categories" . | fromJsonArray) -}}
+{{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" .volume "where" (printf "qbittorrent category %s" .name)) -}}
+{{- $used = append $used .volume -}}
+{{- end -}}
+{{- $out := list "media" -}}
+{{- range $name, $_ := (.Values.dataVolumes | default dict) -}}
+{{- if has $name $used }}{{ $out = append $out $name }}{{ end -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* Cross-component checks of the data volumes; renders nothing. Checks that could refuse 2.9.0-valid values  */}}
+{{/* run only once dataVolumes is set. Accepts: the root context                                                */}}
+{{- define "k8s-mediamanager.validateDataVolumes" -}}
+{{- $v := .Values -}}
+{{- $dataVolumes := $v.dataVolumes | default dict -}}
+{{- $claims := dict (include "k8s-mediamanager.sharedClaimName" .) "media" -}}
+{{- range $name, $volume := $dataVolumes -}}
+{{- if or (eq $name "media") (not (regexMatch "^[a-z0-9]([-a-z0-9]{0,55}[a-z0-9])?$" $name)) -}}
+{{- fail (printf "dataVolumes.%s: the name must be a lowercase DNS label of at most 57 characters, not media" $name) -}}
+{{- end -}}
+{{- if not (and (kindIs "map" $volume) (kindIs "string" $volume.existingClaim) $volume.existingClaim) -}}
+{{- fail (printf "dataVolumes.%s.existingClaim is required (a string)" $name) -}}
+{{- end -}}
+{{- if hasKey $claims $volume.existingClaim -}}
+{{- fail (printf "dataVolumes.%s.existingClaim %s is also the %s volume" $name $volume.existingClaim (get $claims $volume.existingClaim)) -}}
+{{- end -}}
+{{- $_ := set $claims $volume.existingClaim $name -}}
+{{- end -}}
+{{- $importers := list "sonarr" "radarr" "lidarr" -}}
+{{- range $app := $importers -}}
+{{- $values := index $v $app -}}
+{{- if $values.enabled -}}
+{{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $values.dataVolume "where" (printf "%s.dataVolume" $app)) -}}
+{{- range $i, $mount := ($values.extraDataMounts | default list) -}}
+{{- if not (and $mount.volume $mount.mountPath) -}}
+{{- fail (printf "%s.extraDataMounts[%d] needs volume and mountPath" $app $i) -}}
+{{- end -}}
+{{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $mount.volume "where" (printf "%s.extraDataMounts[%d].volume" $app $i)) -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.extraDataMounts[%d].volume" $app $i)) -}}
+{{- if eq $volume (include "k8s-mediamanager.volumeRef" (dict "volume" $values.dataVolume "where" (printf "%s.dataVolume" $app))) -}}
+{{- fail (printf "%s.extraDataMounts[%d] mounts %s, the app's dataVolume: use dataMountPath" $app $i $volume) -}}
+{{- end -}}
+{{- range $j, $other := ($values.extraDataMounts | default list) -}}
+{{- if and (lt $i $j) (eq $volume (include "k8s-mediamanager.volumeRef" (dict "volume" $other.volume "where" (printf "%s.extraDataMounts[%d].volume" $app $j)))) -}}
+{{- fail (printf "%s.extraDataMounts[%d] and [%d] both mount %s" $app $i $j $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- range $i, $category := (include "k8s-mediamanager.qbittorrent.categories" . | fromJsonArray) -}}
+{{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $category.volume "where" (printf "qbittorrent category %s" $category.name)) -}}
+{{- end -}}
+{{- $extraCategories := list -}}
+{{- range $i, $category := ($v.qbittorrent.extraCategories | default list) -}}
+{{- if not (has (toString $category.app) $importers) -}}
+{{- fail (printf "qbittorrent.extraCategories[%d].app must be sonarr, radarr or lidarr (the app whose download client uses it)" $i) -}}
+{{- end -}}
+{{- if not (index $v $category.app).enabled -}}
+{{- fail (printf "qbittorrent.extraCategories[%d].app %s is not enabled" $i $category.app) -}}
+{{- end -}}
+{{- $extraCategories = append $extraCategories (dict "app" $category.app "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $category.volume "where" (printf "qbittorrent.extraCategories[%d].volume" $i)))) -}}
+{{- end -}}
+{{- if $dataVolumes -}}
+{{- /* A data volume mounted through extraVolumes would bypass the checks below. */ -}}
+{{- range $component := list "sonarr" "radarr" "lidarr" "prowlarr" "plex" "qbittorrent" "transmission" "tautulli" -}}
+{{- if (index $v $component).enabled -}}
+{{- range ((index $v $component).extraVolumes | default list) -}}
+{{- if and .persistentVolumeClaim (hasKey $claims (toString .persistentVolumeClaim.claimName)) -}}
+{{- fail (printf "%s.extraVolumes mounts claim %s, a data volume: mount it through the data volume values (README \"Library volumes\")" $component .persistentVolumeClaim.claimName) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- $downloadsShown := dict -}}
+{{- range $app := $importers -}}
+{{- $values := index $v $app -}}
+{{- if $values.enabled -}}
+{{- $dataVolume := include "k8s-mediamanager.volumeRef" (dict "volume" $values.dataVolume "where" (printf "%s.dataVolume" $app)) -}}
+{{- $shown := include "k8s-mediamanager.volumesShowing" (dict "app" $app "values" $values "folder" $v.sharedStorage.subPaths.downloads) | fromJsonArray -}}
+{{- $_ := set $downloadsShown $app $shown -}}
+{{- /* The categories save on dataVolume; an app that cannot see that downloads folder never imports. */ -}}
+{{- if and $v.qbittorrent.enabled (not (has $dataVolume $shown)) -}}
+{{- fail (printf "%s.dataVolume is %s, but no mount of %s shows its downloads folder: set %s.dataMountPath, or a mediaSubPaths downloads entry with volume: %s" $app $dataVolume $app $app $dataVolume) -}}
+{{- end -}}
+{{- range $i, $mount := ($values.extraDataMounts | default list) -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.extraDataMounts[%d].volume" $app $i)) -}}
+{{- /* Only an extra category of this app serves the mount: another app's category imports by copy. */ -}}
+{{- $served := false -}}
+{{- range $extraCategories -}}
+{{- if and (eq .app $app) (eq .volume $volume) }}{{ $served = true }}{{ end -}}
+{{- end -}}
+{{- if and $v.qbittorrent.enabled (not $served) -}}
+{{- fail (printf "%s.extraDataMounts[%d]: no qbittorrent.extraCategories entry of %s saves on volume %s" $app $i $app $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- if and $v.transmission.enabled (or (ne $dataVolume "media") $values.extraDataMounts) -}}
+{{- fail (printf "%s imports into a volume other than media, but Transmission only downloads to media" $app) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.qbittorrent.enabled -}}
+{{- range $i, $category := $extraCategories -}}
+{{- if not (has $category.volume (get $downloadsShown $category.app)) -}}
+{{- fail (printf "qbittorrent.extraCategories[%d]: %s does not show the downloads folder of volume %s, so its downloads are never imported" $i $category.app $category.volume) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.plex.enabled -}}
+{{- $libraryVolumes := $v.plex.libraryVolumes | default dict -}}
+{{- range $library, $_ := $libraryVolumes -}}
+{{- if not (has $library (list "movies" "tv" "music")) -}}
+{{- fail (printf "plex.libraryVolumes.%s: the libraries are movies, tv and music (plex.extraLibraries adds more)" $library) -}}
+{{- end -}}
+{{- end -}}
+{{- $libraryPaths := list "/movies" "/tv" "/music" -}}
+{{- range $i, $library := ($v.plex.extraLibraries | default list) -}}
+{{- if not (and $library.mountPath $library.subPath $library.volume) -}}
+{{- fail (printf "plex.extraLibraries[%d] needs mountPath, volume and subPath" $i) -}}
+{{- end -}}
+{{- range $libraryPaths -}}
+{{- if include "k8s-mediamanager.pathsOverlap" (dict "a" . "b" $library.mountPath) -}}
+{{- fail (printf "plex.extraLibraries[%d] mountPath %s overlaps the library mount %s" $i $library.mountPath .) -}}
+{{- end -}}
+{{- end -}}
+{{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $library.volume "where" (printf "plex.extraLibraries[%d].volume" $i)) -}}
+{{- $libraryPaths = append $libraryPaths $library.mountPath -}}
+{{- end -}}
+{{- /* Every volume an app imports a library into must be visible in Plex: the library mount or an extra one. */ -}}
+{{- range list (list "movies" "radarr") (list "tv" "sonarr") (list "music" "lidarr") -}}
+{{- $library := index . 0 -}}
+{{- $app := index . 1 -}}
+{{- $values := index $v $app -}}
+{{- if $values.enabled -}}
+{{- $folder := trimSuffix "/" (index $v.sharedStorage.subPaths $library) -}}
+{{- $libraryVolume := include "k8s-mediamanager.volumeRef" (dict "volume" (get $libraryVolumes $library) "where" (printf "plex.libraryVolumes.%s" $library)) -}}
+{{- range (include "k8s-mediamanager.volumesShowing" (dict "app" $app "values" $values "folder" $folder) | fromJsonArray) -}}
+{{- $volume := . -}}
+{{- $visible := eq $volume $libraryVolume -}}
+{{- range ($v.plex.extraLibraries | default list) -}}
+{{- $sub := trimSuffix "/" (toString .subPath) -}}
+{{- if and (eq (include "k8s-mediamanager.volumeRef" (dict "volume" .volume "where" "plex.extraLibraries")) $volume) (or (eq $sub $folder) (hasPrefix (printf "%s/" $sub) $folder)) -}}
+{{- $visible = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $visible -}}
+{{- fail (printf "%s shows %s on volume %s, which no Plex mount shows: Plex would not see the imports (plex.libraryVolumes.%s or plex.extraLibraries)" $app $folder $volume $library) -}}
+{{- end -}}
+{{- end -}}
+{{- /* A sub-path mount below the library folder holds part of the library on its own volume. */ -}}
+{{- range $i, $mount := ($values.mediaSubPaths | default list) -}}
+{{- $sub := include "k8s-mediamanager.subPath" $mount.subPath -}}
+{{- if hasPrefix (printf "%s/" $folder) $sub -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.mediaSubPaths[%d].volume" $app $i)) -}}
+{{- $visible := eq $volume $libraryVolume -}}
+{{- range ($v.plex.extraLibraries | default list) -}}
+{{- $extra := trimSuffix "/" (toString .subPath) -}}
+{{- if and (eq (include "k8s-mediamanager.volumeRef" (dict "volume" .volume "where" "plex.extraLibraries")) $volume) (or (eq $extra $sub) (hasPrefix (printf "%s/" $extra) $sub)) -}}
+{{- $visible = true -}}
+{{- end -}}
+{{- end -}}
+{{- if not $visible -}}
+{{- fail (printf "%s.mediaSubPaths[%d] holds %s on volume %s, which no Plex mount shows: Plex would not see the imports" $app $i $sub $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if $v.qbittorrent.enabled -}}
+{{- range ($v.qbittorrent.extraVolumeMounts | default list) -}}
+{{- $path := trimSuffix "/" (toString .mountPath) -}}
+{{- /* An exact /downloads is a duplicate mountPath; the /downloads/ shadow is refused once data volumes exist. */ -}}
+{{- $collides := or (eq (toString .mountPath) "/downloads") (and $dataVolumes (eq $path "/downloads")) -}}
+{{- range $name, $_ := $dataVolumes -}}
+{{- if or (eq $path (printf "/downloads-%s" $name)) (hasPrefix (printf "/downloads-%s/" $name) $path) -}}
+{{- $collides = true -}}
+{{- end -}}
+{{- end -}}
+{{- if $collides -}}
+{{- fail (printf "qbittorrent.extraVolumeMounts %s collides with a per-volume download mount" .mountPath) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{/* PVC — reusable PersistentVolumeClaim template                              */}}
 {{/* Skipped when persistence.existingClaim is set                             */}}
 {{/* Accepts: .context (global), .component (name), .persistence (values block) */}}
@@ -441,21 +769,42 @@ spec:
               mountPath: /config
             - name: tmp
               mountPath: /tmp
-            {{- $data := trimSuffix "/" (.values.dataMountPath | default "") }}
-            {{- range .values.mediaSubPaths }}
-            {{- $sub := trimSuffix "/" (.mountPath | default "") }}
-            {{- /* a sub-path mount at or inside the data mount splits it again, so link() fails with EXDEV */}}
-            {{- if and $data (or (eq $sub $data) (hasPrefix (printf "%s/" $data) $sub) (hasPrefix (printf "%s/" $sub) $data)) }}
-            {{- fail (printf "%s.dataMountPath %s overlaps mediaSubPaths mountPath %s" $.component $data .mountPath) }}
-            {{- end }}
-            - name: media
-              mountPath: {{ .mountPath | quote }}
-              subPath: {{ .subPath | quote }}
-            {{- end }}
+            {{- include "k8s-mediamanager.validateDataVolumes" .context }}
+            {{- $dataMounts := list }}
             {{- with .values.dataMountPath }}
-            - name: media
-              mountPath: {{ . | quote }}
+            {{- $dataMounts = append $dataMounts (dict "mountPath" . "path" (trimSuffix "/" .) "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $.values.dataVolume "where" (printf "%s.dataVolume" $.component))) "label" (printf "%s.dataMountPath" $.component)) }}
             {{- end }}
+            {{- range $i, $mount := (.values.extraDataMounts | default list) }}
+            {{- $dataMounts = append $dataMounts (dict "mountPath" $mount.mountPath "path" (trimSuffix "/" $mount.mountPath) "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.extraDataMounts[%d].volume" $.component $i))) "label" (printf "%s.extraDataMounts[%d]" $.component $i)) }}
+            {{- end }}
+            {{- /* A mount at or inside a data mount splits it again, so link() fails with EXDEV. */}}
+            {{- range $i, $data := $dataMounts }}
+            {{- range $.values.mediaSubPaths }}
+            {{- if include "k8s-mediamanager.pathsOverlap" (dict "a" $data.path "b" .mountPath) }}
+            {{- fail (printf "%s %s overlaps mediaSubPaths mountPath %s" $data.label $data.path .mountPath) }}
+            {{- end }}
+            {{- end }}
+            {{- range $j, $other := $dataMounts }}
+            {{- if and (lt $i $j) (include "k8s-mediamanager.pathsOverlap" (dict "a" $data.path "b" $other.path)) }}
+            {{- fail (printf "%s %s overlaps %s %s" $data.label $data.path $other.label $other.path) }}
+            {{- end }}
+            {{- end }}
+            {{- end }}
+            {{- $usedVolumes := list }}
+            {{- range $i, $mount := .values.mediaSubPaths }}
+            {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "%s.mediaSubPaths[%d].volume" $.component $i)) }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $.context "volume" $volume "where" (printf "%s.mediaSubPaths[%d]" $.component $i)) }}
+              mountPath: {{ $mount.mountPath | quote }}
+              subPath: {{ $mount.subPath | quote }}
+            {{- $usedVolumes = append $usedVolumes $volume }}
+            {{- end }}
+            {{- range $dataMounts }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $.context "volume" .volume "where" .label) }}
+              mountPath: {{ .mountPath | quote }}
+            {{- $usedVolumes = append $usedVolumes .volume }}
+            {{- end }}
+            {{- $ownVolumes := concat (.extraVolumes | default list) (.values.extraVolumes | default list) }}
+            {{- $usedVolumes = concat $usedVolumes (include "k8s-mediamanager.extraMountVolumes" (dict "context" .context "mounts" .values.extraVolumeMounts "volumes" $ownVolumes "where" .component "hint" "mount it with mediaSubPaths[].volume or extraDataMounts") | fromJsonArray) }}
             {{- with .values.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -470,9 +819,9 @@ spec:
         {{- toYaml . | nindent 8 }}
         {{- end }}
       volumes:
-        - name: media
-          persistentVolumeClaim:
-            claimName: {{ .context.Values.sharedStorage.existingClaim }}
+        {{- with include "k8s-mediamanager.dataVolumeSources" (dict "context" .context "volumes" $usedVolumes) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
         - name: config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" .context "component" .component "persistence" .values.persistence) }}

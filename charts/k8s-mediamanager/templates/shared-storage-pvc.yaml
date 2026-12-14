@@ -2,15 +2,14 @@
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
-  name: {{ include "k8s-mediamanager.fullname" . }}-shared-storage
+  name: {{ include "k8s-mediamanager.sharedClaimName" . }}
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "shared-storage") | nindent 4 }}
+    {{- with .Values.sharedStorage.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
   {{- with .Values.sharedStorage.annotations }}
   annotations:
-    {{- toYaml . | nindent 4 }}
-  {{- end }}
-  {{- with .Values.sharedStorage.labels }}
-  labels:
     {{- toYaml . | nindent 4 }}
   {{- end }}
 spec:

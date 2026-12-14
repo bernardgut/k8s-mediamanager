@@ -53,6 +53,7 @@ spec:
               containerPort: {{ .Values.transmission.service.peer.port }}
               protocol: UDP
           volumeMounts:
+            {{- include "k8s-mediamanager.validateDataVolumes" . }}
             - name: config
               mountPath: /config
             - name: media
@@ -101,7 +102,7 @@ spec:
       volumes:
         - name: media
           persistentVolumeClaim:
-            claimName: {{ .Values.sharedStorage.existingClaim }}
+            claimName: {{ include "k8s-mediamanager.sharedClaimName" . | quote }}
         - name: config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "transmission" "persistence" .Values.transmission.persistence) }}
