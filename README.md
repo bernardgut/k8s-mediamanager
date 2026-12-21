@@ -711,6 +711,10 @@ so enable `metrics` on every app it should cover.
 one listener of their gateway (for example the HTTPS one). Empty attaches them to every
 listener whose hostname matches, cleartext HTTP included.
 
+`gateway.public.responseHeaders` sets headers on every reply of the public hostname, through a
+`ResponseHeaderModifier` filter on the Plex route: for example `Strict-Transport-Security` where the
+hostname is not behind a CDN that adds it. Empty (the default) adds no filter.
+
 ## TODO
 - [X] Finish adding support for serviceAccount
 - [X] Add support for lidarr

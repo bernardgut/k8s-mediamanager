@@ -6,6 +6,7 @@
   "gatewayNamespace" .Values.gateway.public.namespace
   "sectionName" .Values.gateway.public.sectionName
   "hostname" .Values.gateway.public.hostname
+  "responseHeaders" .Values.gateway.public.responseHeaders
   "path" "/"
   "port" .Values.plex.service.port
 ) }}

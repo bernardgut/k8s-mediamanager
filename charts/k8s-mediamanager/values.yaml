@@ -86,6 +86,9 @@ gateway:
     namespace: "gateways"
     hostname: "k8s-plex.k8s.test"
     sectionName: ""
+    # Headers set on every reply of this hostname, e.g. {Strict-Transport-Security: "max-age=86400"} where no CDN adds
+    # them.
+    responseHeaders: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Plex Media Server

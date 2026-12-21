@@ -634,6 +634,7 @@ spec:
 {{/* HTTPRoute — reusable Gateway API HTTPRoute                                */}}
 {{/* Accepts: .context, .component, .gatewayName, .gatewayNamespace,           */}}
 {{/*          .hostname, .path, .port                                          */}}
+{{/* Optional: .sectionName, .responseHeaders (name: value map, set on replies) */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{- define "k8s-mediamanager.httproute" -}}
 apiVersion: gateway.networking.k8s.io/v1
@@ -659,6 +660,16 @@ spec:
       backendRefs:
         - name: {{ include "k8s-mediamanager.fullname" .context }}-{{ .component }}
           port: {{ .port }}
+      {{- with .responseHeaders }}
+      filters:
+        - type: ResponseHeaderModifier
+          responseHeaderModifier:
+            set:
+              {{- range $name, $value := . }}
+              - name: {{ $name | quote }}
+                value: {{ $value | quote }}
+              {{- end }}
+      {{- end }}
 {{- end }}
 
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
