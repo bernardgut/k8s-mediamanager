@@ -10,12 +10,16 @@ each category saves and downloads on its own volume, so the completion move and 
 {{- $perVolume := not (empty .Values.dataVolumes) }}
 {{- $categoriesJson := dict }}
 {{- range (include "k8s-mediamanager.qbittorrent.categories" . | fromJsonArray) }}
+{{- $options := dict "save_path" "" }}
 {{- if $perVolume }}
 {{- $mount := include "k8s-mediamanager.downloadsMountPath" .volume }}
-{{- $_ := set $categoriesJson .name (dict "save_path" $mount "download_path" (printf "%s/temp" $mount)) }}
-{{- else }}
-{{- $_ := set $categoriesJson .name (dict "save_path" "") }}
+{{- $options = dict "save_path" $mount "download_path" (printf "%s/temp" $mount) }}
 {{- end }}
+{{- /* WARNING: the action deletes the downloaded files; it fits only an app that imports by hardlink or copy. */}}
+{{- with .shareLimits }}
+{{- $options = merge $options (dict "ratio_limit" .ratio "seeding_time_limit" (int .seedingMinutes) "inactive_seeding_time_limit" (int .inactiveSeedingMinutes) "share_limit_action" "RemoveWithContent") }}
+{{- end }}
+{{- $_ := set $categoriesJson .name $options }}
 {{- end }}
 {{- $shareLimits := .Values.qbittorrent.config.shareLimits }}
 {{- $peerDiscovery := .Values.qbittorrent.config.peerDiscovery }}

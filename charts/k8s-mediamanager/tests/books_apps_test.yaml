@@ -1,0 +1,1468 @@
+# Bindery, BookOrbit, its metadata add-ons and their network policies; books_config_test.yaml has the settings jobs.
+suite: books apps in the whole chart
+templates:
+  - templates/*.yaml
+  - templates/NOTES.txt
+release:
+  name: kmm
+tests:
+  - it: renders nothing of the books apps with default values
+    asserts:
+      - notMatchRegex: &books-objects
+          path: metadata.name
+          pattern: bindery|bookorbit|books|prowlarr-api-key
+      # Shows that the wildcard above finds the templates: without any, the check before could not fail.
+      - containsDocument: {kind: Deployment, apiVersion: apps/v1, name: kmm-k8s-mediamanager-prowlarr}
+        template: templates/prowlarr/deployment.yaml
+      - notMatchRegexRaw:
+          pattern: (?i)bindery|bookorbit
+        template: templates/NOTES.txt
+  # helm upgrade --reuse-values brings the values of the last release, which may be older than the two blocks.
+  - it: renders the other apps with values that do not know Bindery and BookOrbit
+    set:
+      bindery: null
+      bookorbit: null
+      global.prometheusRule.enabled: true
+      gateway.restricted.enabled: true
+      cleanuparr.enabled: true
+    asserts:
+      - notMatchRegex: *books-objects
+      - containsDocument: {kind: Deployment, apiVersion: apps/v1, name: kmm-k8s-mediamanager-qbittorrent}
+        template: templates/qbittorrent/deployment.yaml
+  - it: renders no books alert for apps that are off
+    set:
+      global.prometheusRule.enabled: true
+    asserts:
+      - notMatchRegex: *books-objects
+      - hasDocuments:
+          count: 1
+        template: templates/prometheusrule.yaml
+  - it: renders no settings job for apps that are off
+    set:
+      bindery.config.enabled: true
+      bookorbit.config.enabled: true
+    asserts:
+      - notMatchRegex: *books-objects
+      - hasDocuments:
+          count: 0
+        template: templates/books-config/jobs.yaml
+  - it: gives every object of the books apps a name that the tests above look for
+    templates:
+      - templates/bindery/deployment.yaml
+      - templates/bindery/httproute.yaml
+      - templates/bindery/pvc.yaml
+      - templates/bindery/service.yaml
+      - templates/bindery/servicemonitor.yaml
+      - templates/bookorbit/deployment.yaml
+      - templates/bookorbit/httproute.yaml
+      - templates/bookorbit/metadata-providers.yaml
+      - templates/bookorbit/pvc.yaml
+      - templates/bookorbit/service.yaml
+      - templates/books-config/configmaps.yaml
+      - templates/books-config/jobs.yaml
+      - templates/books-config/prometheusrule.yaml
+      - templates/network-policies/bindery.cnp.yaml
+      - templates/network-policies/bookorbit.cnp.yaml
+      - templates/network-policies/books-config.cnp.yaml
+      - templates/prowlarr/api-key.secret.yaml
+    set: &everything
+      global.prometheusRule.enabled: true
+      gateway.restricted.enabled: true
+      prowlarr.apiKey: fake-prowlarr-key
+      bindery: {enabled: true, existingSecret: bindery-login, config: {enabled: true}}
+      bookorbit:
+        enabled: true
+        existingSecret: bookorbit-login
+        database:
+          host: pg.example.test
+          existingSecret: bookorbit-db
+          podLabels: {io.kubernetes.pod.namespace: db, cnpg.io/cluster: pg}
+        config: {enabled: true}
+    asserts:
+      - matchRegex: *books-objects
+  - it: requests and limits CPU and memory for every container, as admission policies can demand
+    templates:
+      - templates/bindery/deployment.yaml
+      - templates/bookorbit/deployment.yaml
+      - templates/books-config/jobs.yaml
+    set: *everything
+    asserts:
+      - exists: &cpu-request {path: "$..containers[0].resources.requests.cpu"}
+      - exists: &memory-request {path: "$..containers[0].resources.requests.memory"}
+      - exists: &cpu-limit {path: "$..containers[0].resources.limits.cpu"}
+      - exists: &memory-limit {path: "$..containers[0].resources.limits.memory"}
+      - exists: *cpu-request
+        template: templates/bookorbit/metadata-providers.yaml
+        documentSelector: &deployments {path: kind, value: Deployment, matchMany: true}
+      - exists: *memory-request
+        template: templates/bookorbit/metadata-providers.yaml
+        documentSelector: *deployments
+      - exists: *cpu-limit
+        template: templates/bookorbit/metadata-providers.yaml
+        documentSelector: *deployments
+      - exists: *memory-limit
+        template: templates/bookorbit/metadata-providers.yaml
+        documentSelector: *deployments
+  - it: runs both apps in global.timezone
+    templates:
+      - templates/bindery/deployment.yaml
+      - templates/bookorbit/deployment.yaml
+    set:
+      <<: *everything
+      global.timezone: Europe/Paris
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: TZ, value: Europe/Paris}
+  - it: mounts the downloads of the volume of Bindery where Bindery expects them from qBittorrent
+    template: templates/qbittorrent/deployment.yaml
+    set:
+      dataVolumes.books.existingClaim: my-books
+      bindery.enabled: true
+      bindery.dataVolume: books
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-books, mountPath: /downloads-books, subPath: downloads}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DOWNLOAD_PATH_REMAP, value: "/downloads-books:/data/downloads"}
+        template: templates/bindery/deployment.yaml
+  - it: defines no book category in qBittorrent while Bindery is off
+    template: templates/qbittorrent/configmap.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["categories.json"]
+          pattern: books
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"tv-sonarr": \{'
+  - it: admits no Bindery to qBittorrent and Prowlarr while it is off
+    templates:
+      - templates/network-policies/qbittorrent.cnp.yaml
+      - templates/network-policies/prowlarr.cnp.yaml
+    asserts:
+      - contains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: sonarr}}
+      - notContains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: bindery}}
+---
+suite: Bindery
+templates:
+  - templates/bindery/deployment.yaml
+  - templates/bindery/httproute.yaml
+  - templates/bindery/pvc.yaml
+  - templates/bindery/service.yaml
+  - templates/bindery/servicemonitor.yaml
+  - templates/qbittorrent/configmap.yaml
+release:
+  name: kmm
+set:
+  bindery.enabled: true
+  gateway.restricted.enabled: true
+tests:
+  - it: holds no secret, even with a login, metadata keys and the settings job
+    template: templates/bindery/deployment.yaml
+    set:
+      bindery.existingSecret: bindery-login
+      bindery.config.enabled: true
+      bindery.config.metadataSecret: book-metadata
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - {name: media, persistentVolumeClaim: {claimName: media-pvc}}
+            - {name: config, persistentVolumeClaim: {claimName: kmm-k8s-mediamanager-bindery}}
+            - {name: tmp, emptyDir: {}}
+      - notExists:
+          path: $..valueFrom
+      - notExists:
+          path: $..envFrom
+      - notMatchRegex:
+          path: $..env[*].name
+          pattern: (?i)key|password|secret|token
+  - it: runs without privileges on a read-only root filesystem
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+  - it: runs as the user that the app checks for at its start
+    template: templates/bindery/deployment.yaml
+    set:
+      global.puid: 2001
+      global.pgid: 2002
+    asserts:
+      - isSubset:
+          path: spec.template.spec.securityContext
+          content: {runAsUser: 2001, runAsGroup: 2002, fsGroup: 2002}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_PUID, value: "2001"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_PGID, value: "2002"}
+  - it: replaces its pod, because two would corrupt the database
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.replicas
+          value: 1
+  - it: sends no telemetry
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_TELEMETRY_DISABLED, value: "true"}
+  - it: marks its cookies as secure, although it gets plain HTTP from the gateway
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_COOKIE_SECURE, value: always}
+  - it: keeps its database and backups on its own claim
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: config, mountPath: /config}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DATA_DIR, value: /config}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DB_PATH, value: /config/bindery.db}
+
+  # Data volume. Imports are hardlinks only while the library and the downloads share one mount.
+  - it: mounts the whole media volume once
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config}
+            - {name: tmp, mountPath: /tmp}
+            - {name: media, mountPath: /data}
+  - it: mounts the whole volume of its dataVolume once instead
+    template: templates/bindery/deployment.yaml
+    set: &books-volume
+      dataVolumes.books.existingClaim: my-books
+      bindery.dataVolume: books
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config}
+            - {name: tmp, mountPath: /tmp}
+            - {name: media-books, mountPath: /data}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-books, persistentVolumeClaim: {claimName: my-books}}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media}
+          any: true
+  - it: keeps the library and the downloads below its one mount
+    template: templates/bindery/deployment.yaml
+    set:
+      bindery.dataMountPath: /volume/
+      sharedStorage.subPaths.books: shelf/books
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_LIBRARY_DIR, value: /volume/shelf/books}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DOWNLOAD_DIR, value: /volume/downloads}
+  - it: maps the downloads path of qBittorrent on the media volume to its own
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DOWNLOAD_PATH_REMAP, value: "/downloads:/data/downloads"}
+  - it: maps the downloads path of qBittorrent on a dataVolumes volume to its own
+    template: templates/bindery/deployment.yaml
+    set: *books-volume
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_DOWNLOAD_PATH_REMAP, value: "/downloads-books:/data/downloads"}
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"books": \{[^}]*"save_path": "/downloads-books"'
+        template: templates/qbittorrent/configmap.yaml
+  - it: refuses an unknown data volume
+    template: templates/bindery/deployment.yaml
+    set:
+      bindery.dataVolume: books
+    asserts:
+      - failedTemplate:
+          errorMessage: 'bindery.dataVolume: unknown data volume "books" (media or a dataVolumes key)'
+
+  # HTTP. Everything moves with the URL base, which is the path of the route.
+  - it: trusts no proxy by default
+    template: templates/bindery/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_TRUSTED_PROXY}
+          any: true
+  - it: trusts the proxy ranges of the gateway once they are set
+    template: templates/bindery/deployment.yaml
+    set:
+      gateway.restricted.proxyCIDRs: [10.244.0.0/16, "fd00:244::/64"]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_TRUSTED_PROXY, value: "10.244.0.0/16,fd00:244::/64"}
+  - it: probes below the URL base
+    template: templates/bindery/deployment.yaml
+    set: &other-base
+      bindery.ingress.path: /shelf/
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_URL_BASE, value: /shelf}
+      - equal:
+          path: spec.template.spec.containers[0].startupProbe.httpGet.path
+          value: /shelf/api/v1/health
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet.path
+          value: /shelf/api/v1/health
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet.path
+          value: /shelf/api/v1/health/ready
+  - it: uses the port of its Service everywhere
+    template: templates/bindery/deployment.yaml
+    set:
+      bindery.service.port: 8788
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BINDERY_PORT, value: "8788"}
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 8788
+      - equal:
+          path: $..httpGet.port
+          value: 8788
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 8788
+        template: templates/bindery/service.yaml
+      - equal:
+          path: spec.rules[1].backendRefs[0].port
+          value: 8788
+        template: templates/bindery/httproute.yaml
+  - it: renders no route while the restricted gateway is off
+    template: templates/bindery/httproute.yaml
+    set:
+      gateway.restricted.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders no route without bindery.ingress
+    template: templates/bindery/httproute.yaml
+    set:
+      bindery.ingress.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: attaches its route to the listener of the restricted gateway
+    template: templates/bindery/httproute.yaml
+    set:
+      gateway.restricted.hostname: media.example.test
+      gateway.restricted.sectionName: media-https
+    asserts:
+      - equal:
+          path: spec.parentRefs
+          value:
+            - {name: internal-gateway, namespace: gateways, sectionName: media-https}
+      - equal:
+          path: spec.hostnames
+          value: [media.example.test]
+  - it: closes only the metrics and the unused feeds while the settings job is off
+    template: templates/bindery/httproute.yaml
+    asserts:
+      - equal:
+          path: spec.rules[0]
+          value:
+            matches:
+              - path: {type: PathPrefix, value: /bindery/metrics}
+              - path: {type: PathPrefix, value: /bindery/opds}
+              - path: {type: PathPrefix, value: /bindery/bridge}
+            filters:
+              - type: RequestRedirect
+                requestRedirect:
+                  path: {type: ReplaceFullPath, replaceFullPath: /bindery/}
+                  statusCode: 302
+  - it: redirects the first setup too once the settings job creates the account
+    template: templates/bindery/httproute.yaml
+    set:
+      bindery.existingSecret: bindery-login
+      bindery.config.enabled: true
+    asserts:
+      - equal:
+          path: spec.rules[0].matches
+          value:
+            - path: {type: PathPrefix, value: /bindery/api/v1/auth/setup}
+            - path: {type: PathPrefix, value: /bindery/metrics}
+            - path: {type: PathPrefix, value: /bindery/opds}
+            - path: {type: PathPrefix, value: /bindery/bridge}
+  - it: sends everything else below the URL base to the app
+    template: templates/bindery/httproute.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.rules
+          count: 2
+      - equal:
+          path: spec.rules[1]
+          value:
+            matches:
+              - path: {type: PathPrefix, value: /bindery}
+            backendRefs:
+              - {name: kmm-k8s-mediamanager-bindery, port: 8787}
+  - it: redirects the same paths below another URL base
+    template: templates/bindery/httproute.yaml
+    set: *other-base
+    asserts:
+      - matchRegex:
+          path: spec.rules[0].matches[*].path.value
+          pattern: ^/shelf/(metrics|opds|bridge)$
+      - equal:
+          path: spec.rules[0].filters[0].requestRedirect.path.replaceFullPath
+          value: /shelf/
+
+  - it: is scraped on the port of its UI, below the URL base
+    template: templates/bindery/servicemonitor.yaml
+    set: *other-base
+    asserts:
+      - equal:
+          path: spec.endpoints
+          value:
+            - {port: bindery-port, scheme: http, path: /shelf/metrics}
+      - equal:
+          path: spec.ports[0].name
+          value: bindery-port
+        template: templates/bindery/service.yaml
+  - it: renders no ServiceMonitor without metrics
+    template: templates/bindery/servicemonitor.yaml
+    set:
+      bindery.metrics.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders no ServiceMonitor without bindery.metrics.serviceMonitor
+    template: templates/bindery/servicemonitor.yaml
+    set:
+      bindery.metrics.serviceMonitor: false
+    asserts:
+      - hasDocuments:
+          count: 0
+
+  - it: keeps its database when the release is uninstalled
+    template: templates/bindery/pvc.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+  - it: uses an existing claim instead of creating one
+    template: templates/bindery/pvc.yaml
+    set:
+      bindery.persistence.existingClaim: bindery-data
+    asserts:
+      - hasDocuments:
+          count: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: config, persistentVolumeClaim: {claimName: bindery-data}}
+        template: templates/bindery/deployment.yaml
+
+  # qBittorrent. RemoveWithContent deletes the files of a download, so no category of another app may carry it.
+  - it: lets qBittorrent delete finished downloads in the categories of Bindery only
+    template: templates/qbittorrent/configmap.yaml
+    asserts:
+      - equal:
+          path: data["categories.json"]
+          value: |
+            {
+              "audiobooks": {
+                "inactive_seeding_time_limit": 10080,
+                "ratio_limit": -1,
+                "save_path": "",
+                "seeding_time_limit": 10080,
+                "share_limit_action": "RemoveWithContent"
+              },
+              "books": {
+                "inactive_seeding_time_limit": 10080,
+                "ratio_limit": -1,
+                "save_path": "",
+                "seeding_time_limit": 10080,
+                "share_limit_action": "RemoveWithContent"
+              },
+              "lidarr": {
+                "save_path": ""
+              },
+              "radarr": {
+                "save_path": ""
+              },
+              "radarr-imported": {
+                "save_path": ""
+              },
+              "tv-sonarr": {
+                "save_path": ""
+              },
+              "tv-sonarr-imported": {
+                "save_path": ""
+              }
+            }
+  - it: reads a missing share limit as no limit, also of an app that has none in the chart
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      bindery.shareLimits: {ratio: null, seedingMinutes: null, inactiveSeedingMinutes: 700}
+      radarr.shareLimits: {ratio: 2}
+    asserts:
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"books": \{\s+"inactive_seeding_time_limit": 700,\s+"ratio_limit": -1,[^}]*"seeding_time_limit": -1'
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"radarr": \{\s+"inactive_seeding_time_limit": -1,\s+"ratio_limit": 2,[^}]*"seeding_time_limit": -1,'
+  - it: takes share limits given as text for the numbers they are
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      bindery.shareLimits: {ratio: "1.5", seedingMinutes: "600", inactiveSeedingMinutes: "-1"}
+    asserts:
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"inactive_seeding_time_limit": -1,\s+"ratio_limit": 1.5,[^}]*"seeding_time_limit": 600,'
+  - it: refuses a seeding time that ends before the import
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      bindery.shareLimits.seedingMinutes: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "bindery.shareLimits.seedingMinutes is 0: .*use 60 or more, or -1 for no limit"
+  - it: refuses a ratio that is reached at once
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      bindery.shareLimits.ratio: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "bindery.shareLimits.ratio is 0: .*use 0.1 or more, or -1 for no limit"
+  - it: ends the downloads of Bindery at the limits of bindery.shareLimits
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      bindery.shareLimits: {ratio: 1.5, seedingMinutes: 600, inactiveSeedingMinutes: 700}
+    asserts:
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"books": \{\s+"inactive_[a-z_]+": 700,\s+"ratio_limit": 1\.5,[^}]+"seeding_time_limit": 600,'
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"audiobooks": \{\s+"inactive_[a-z_]+": 700,\s+"ratio_limit": 1\.5,[^}]+"seeding_time_limit": 600,'
+  - it: keeps the paths of a dataVolumes volume next to the limits
+    template: templates/qbittorrent/configmap.yaml
+    set: *books-volume
+    asserts:
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"books": \{\s+"download_path": "/downloads-books/temp",[^}]+"RemoveWithContent"'
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"audiobooks": \{\s+"download_path": "/downloads-books/temp",[^}]+"RemoveWithContent"'
+---
+suite: BookOrbit
+templates:
+  - templates/bookorbit/deployment.yaml
+  - templates/bookorbit/httproute.yaml
+  - templates/bookorbit/pvc.yaml
+  - templates/bookorbit/service.yaml
+release:
+  name: kmm
+set:
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.database.host: pg.example.test
+  bookorbit.database.existingSecret: bookorbit-db
+  gateway.restricted.enabled: true
+tests:
+  - it: listens on IPv6 and IPv4
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: HOST, value: "::"}
+  - it: uses the port of its Service everywhere
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.service.port: 3001
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: PORT, value: "3001"}
+      - equal:
+          path: spec.template.spec.containers[0].ports[0].containerPort
+          value: 3001
+      - equal:
+          path: $..tcpSocket.port
+          value: 3001
+      - equal:
+          path: $..httpGet.port
+          value: 3001
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 3001
+        template: templates/bookorbit/service.yaml
+      - equal:
+          path: spec.rules[0].backendRefs[0].port
+          value: 3001
+        template: templates/bookorbit/httproute.yaml
+  - it: reads every secret from a mounted file
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.existingSecretKeys: {jwtSecret: signing-key, setupToken: first-setup, encryptionKey: request-key}
+      bookorbit.database.existingSecretKey: pg-password
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: JWT_SECRET_FILE, value: /secrets/app/signing-key}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: SETUP_BOOTSTRAP_TOKEN_FILE, value: /secrets/app/first-setup}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BOOK_REQUEST_ENCRYPTION_KEY_FILE, value: /secrets/app/request-key}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POSTGRES_PASSWORD_FILE, value: /secrets/database/pg-password}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: app-secrets, mountPath: /secrets/app, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: database-secret, mountPath: /secrets/database, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: app-secrets
+            secret:
+              secretName: bookorbit-login
+              defaultMode: 288
+              items:
+                - {key: signing-key, path: signing-key}
+                - {key: first-setup, path: first-setup}
+                - {key: request-key, path: request-key}
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: database-secret
+            secret:
+              secretName: bookorbit-db
+              defaultMode: 288
+              items:
+                - {key: pg-password, path: pg-password}
+      - notExists:
+          path: $..valueFrom
+      - notExists:
+          path: $..envFrom
+  - it: mounts neither the admin password nor an encryption key by default
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "app-secrets")].secret.items
+          value:
+            - {key: jwt_secret, path: jwt_secret}
+            - {key: setup_token, path: setup_token}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BOOK_REQUEST_ENCRYPTION_KEY_FILE}
+          any: true
+  - it: rolls the pod when credentialsRevision changes
+    template: templates/bookorbit/deployment.yaml
+    set:
+      global.credentialsRevision: "7"
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["credentials/revision"]
+          value: "7"
+  - it: connects to the declared database
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.database: {port: 5433, name: shelf, user: reader}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POSTGRES_HOST, value: pg.example.test}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POSTGRES_PORT, value: "5433"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POSTGRES_DB, value: shelf}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: POSTGRES_USER, value: reader}
+  - it: takes no database port from a Service of the namespace
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.enableServiceLinks
+          value: false
+  - it: names no TLS mode by default
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: PGSSLMODE}
+          any: true
+  # The PostgreSQL client treats a mode it does not know like none.
+  - it: refuses a misspelled TLS mode
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.database.sslMode: verify_full
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookorbit.database.sslMode verify_full is not one of disable, no-verify, prefer"
+  - it: connects with the TLS mode of database.sslMode
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.database.sslMode: no-verify
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: PGSSLMODE, value: no-verify}
+  - it: runs without privileges on a read-only root filesystem
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: HOME, value: /tmp}
+  - it: replaces its pod, because two versions must not share the database
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.replicas
+          value: 1
+  - it: goes out of service but does not restart while the database is away
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - isSubset:
+          path: spec.template.spec.containers[0].startupProbe
+          content: {tcpSocket: {port: 3000}}
+      - isSubset:
+          path: spec.template.spec.containers[0].livenessProbe
+          content: {tcpSocket: {port: 3000}}
+      - isSubset:
+          path: spec.template.spec.containers[0].readinessProbe
+          content: {httpGet: {path: /api/v1/health, port: 3000}}
+  - it: limits the heap, so that images and archives fit next to it
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.heapMegabytes: 1024
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: NODE_MAX_OLD_SPACE_SIZE, value: "1024"}
+  - it: looks for no ready-made add-ons on GitHub, which the network policy blocks
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: METADATA_PROVIDER_DIRECTORY_URL, value: "off"}
+  - it: limits /tmp, which holds every upload once more
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.tmpSizeLimit: 9Gi
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: tmp, emptyDir: {sizeLimit: 9Gi}}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: tmp, mountPath: /tmp}
+  - it: keeps its data volume when the release is uninstalled
+    template: templates/bookorbit/pvc.yaml
+    asserts:
+      - equal:
+          path: metadata.annotations["helm.sh/resource-policy"]
+          value: keep
+  - it: uses an existing claim instead of creating one
+    template: templates/bookorbit/pvc.yaml
+    set:
+      bookorbit.persistence.existingClaim: bookorbit-data
+    asserts:
+      - hasDocuments:
+          count: 0
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: data, persistentVolumeClaim: {claimName: bookorbit-data}}
+        template: templates/bookorbit/deployment.yaml
+
+  - it: renders no route while the restricted gateway is off
+    template: templates/bookorbit/httproute.yaml
+    set:
+      gateway.restricted.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders no route without bookorbit.ingress
+    template: templates/bookorbit/httproute.yaml
+    set:
+      bookorbit.ingress.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: has a hostname and a listener of its own
+    template: templates/bookorbit/httproute.yaml
+    set: &own-hostname
+      gateway.restricted.hostname: media.example.test
+      gateway.restricted.sectionName: media-https
+      bookorbit.ingress.hostname: books.example.test
+      bookorbit.ingress.sectionName: books-https
+    asserts:
+      - equal:
+          path: spec.parentRefs
+          value:
+            - {name: internal-gateway, namespace: gateways, sectionName: books-https}
+      - equal:
+          path: spec.hostnames
+          value: [books.example.test]
+      - equal:
+          path: spec.rules
+          value:
+            - matches:
+                - path: {type: PathPrefix, value: /}
+              backendRefs:
+                - {name: kmm-k8s-mediamanager-bookorbit, port: 3000}
+  - it: names no listener by default, not even that of the other apps
+    template: templates/bookorbit/httproute.yaml
+    set:
+      gateway.restricted.sectionName: media-https
+    asserts:
+      - notExists:
+          path: spec.parentRefs[0].sectionName
+  - it: knows its public address
+    template: templates/bookorbit/deployment.yaml
+    set: *own-hostname
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: APP_URL, value: "https://books.example.test"}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: CLIENT_URL, value: "https://books.example.test"}
+  - it: trusts the proxy ranges of the gateway once they are set
+    template: templates/bookorbit/deployment.yaml
+    set:
+      gateway.restricted.proxyCIDRs: [10.244.0.0/16, "fd00:244::/64"]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: TRUST_PROXY, value: "10.244.0.0/16,fd00:244::/64"}
+
+  - it: shows the library of Bindery and the dock through one mount of a data volume
+    template: templates/bookorbit/deployment.yaml
+    set:
+      dataVolumes.books.existingClaim: my-books
+      bindery.enabled: true
+      bindery.dataVolume: books
+      bookorbit.mediaSubPaths:
+        - {mountPath: /library, volume: books, subPath: media}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-books, mountPath: /library, subPath: media}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: media-books, persistentVolumeClaim: {claimName: my-books}}
+      - notContains:
+          path: spec.template.spec.volumes
+          content: {name: media}
+          any: true
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: BOOK_DOCK_PATH, value: /library/dock}
+  - it: offers only /library for a new library
+    template: templates/bookorbit/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIBRARY_BROWSE_ROOT, value: /library}
+  - it: refuses to run without its Secret
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.existingSecret is required
+  - it: refuses to run without a database host
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.database.host: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.database.host and bookorbit.database.existingSecret are required
+  - it: refuses to run without the Secret of the database
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.database.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.database.host and bookorbit.database.existingSecret are required
+  - it: refuses a mount outside /library
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.mediaSubPaths:
+        - {mountPath: /library, subPath: media}
+        - {mountPath: /library2, subPath: media/comics}
+    asserts:
+      - failedTemplate:
+          errorPattern: 'bookorbit.mediaSubPaths\[1\]: BookOrbit only offers folders below /library, not /library2'
+  - it: refuses a dock that is on no mount
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.dockPath: /library/docks
+    asserts:
+      - failedTemplate:
+          errorMessage: bookorbit.dockPath /library/docks is on no bookorbit.mediaSubPaths mount
+  - it: refuses a mount of the downloads folder
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.mediaSubPaths:
+        - {mountPath: /library, subPath: media}
+        - {mountPath: /library/downloads, subPath: downloads/}
+    asserts:
+      - failedTemplate: &downloads-shown
+          errorPattern: bookorbit.mediaSubPaths shows the downloads folder
+  - it: refuses a mount inside the downloads folder
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.mediaSubPaths:
+        - {mountPath: /library, subPath: media}
+        - {mountPath: /library/inbox, subPath: downloads/books}
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.mediaSubPaths\[1\] is inside the downloads folder
+  - it: refuses a mount of a whole volume, which shows the downloads folder
+    template: templates/bookorbit/deployment.yaml
+    set:
+      bookorbit.mediaSubPaths:
+        - {mountPath: /library}
+    asserts:
+      - failedTemplate: *downloads-shown
+  - it: refuses a Bindery volume that no BookOrbit mount shows
+    template: templates/bookorbit/deployment.yaml
+    set:
+      dataVolumes.books.existingClaim: my-books
+      bindery.enabled: true
+      bindery.dataVolume: books
+    asserts:
+      - failedTemplate:
+          errorPattern: bindery files books in media/books on volume books, which no bookorbit.mediaSubPaths entry shows
+---
+suite: BookOrbit metadata add-ons
+templates:
+  - templates/bookorbit/metadata-providers.yaml
+  - templates/books-config/configmaps.yaml
+  - templates/network-policies/bookorbit.cnp.yaml
+release:
+  name: kmm
+set:
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.database.podLabels: {io.kubernetes.pod.namespace: db, cnpg.io/cluster: pg}
+  bookorbit.config.enabled: true
+tests:
+  - it: gives MangaBaka no probe, because the kubelet cannot reach it
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector:
+      path: spec.selector.matchLabels.app
+      value: bookorbit-mangabaka
+    asserts:
+      - isKind:
+          of: Deployment
+      - notExists:
+          path: spec.template.spec.containers[0].startupProbe
+      - notExists:
+          path: spec.template.spec.containers[0].livenessProbe
+      - notExists:
+          path: spec.template.spec.containers[0].readinessProbe
+  - it: gives MangaBaka an IPv4 Service whatever the other Services use
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector:
+      path: spec.selector.app
+      value: bookorbit-mangabaka
+    set: &ipv6-services
+      global.ipFamilies: [IPv6]
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: spec.ipFamilies
+          value: [IPv4]
+  - it: gives BnF the address families of the other Services
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector:
+      path: spec.selector.app
+      value: bookorbit-bnf
+    set: *ipv6-services
+    asserts:
+      - isKind:
+          of: Service
+      - equal:
+          path: spec.ipFamilies
+          value: [IPv6]
+  - it: probes BnF on /health
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector:
+      path: spec.selector.matchLabels.app
+      value: bookorbit-bnf
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.httpGet
+          value: {path: /health, port: 8080}
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.httpGet
+          value: {path: /health, port: 8080}
+  - it: lets the add-ons listen on the port of their Services
+    template: templates/bookorbit/metadata-providers.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: PORT, value: "8080"}
+        documentSelector: &deployments
+          path: kind
+          value: Deployment
+          matchMany: true
+      - equal:
+          path: spec.ports[0].targetPort
+          value: 8080
+        documentSelector:
+          path: kind
+          value: Service
+          matchMany: true
+  - it: runs the add-ons without privileges and without an API token
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector: *deployments
+    asserts:
+      - hasDocuments:
+          count: 2
+          filterAware: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+  - it: registers both add-ons in BookOrbit by the names of their Services
+    template: templates/books-config/configmaps.yaml
+    documentSelector: &bookorbit-config
+      path: metadata.name
+      value: kmm-k8s-mediamanager-bookorbit-config
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"bnf": \{\s+"baseUrl": "http://kmm-k8s-mediamanager-bookorbit-bnf:8080"'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"mangabaka": \{\s+"baseUrl": "http://kmm-k8s-mediamanager-bookorbit-mangabaka:8080"'
+  - it: renders neither a Deployment nor a Service of a disabled add-on
+    template: templates/bookorbit/metadata-providers.yaml
+    set: &without-mangabaka
+      bookorbit.metadataProviders.mangabaka.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 2
+      - equal:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bookorbit-bnf
+  - it: opens the network to no disabled add-on
+    template: templates/network-policies/bookorbit.cnp.yaml
+    set: *without-mangabaka
+    asserts:
+      - hasDocuments:
+          count: 2
+      - notEqual:
+          path: $..matchLabels.app
+          value: bookorbit-mangabaka
+      - equal:
+          path: spec.egressDeny[0].toEndpoints[0].matchExpressions[0].values
+          value: [bookorbit-bnf]
+        documentIndex: 0
+  - it: registers no disabled add-on in BookOrbit
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-config
+    set: *without-mangabaka
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"externalProviders": \{\s+"bnf": \{[^{}]*\}\s+\}'
+  - it: closes the whole namespace to BookOrbit without any add-on
+    template: templates/network-policies/bookorbit.cnp.yaml
+    set:
+      bookorbit.metadataProviders.bnf.enabled: false
+      bookorbit.metadataProviders.mangabaka.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 1
+      - equal:
+          path: spec.egressDeny[0]
+          value: {toEndpoints: [{}]}
+---
+# The baseline of the chart admits all traffic inside the namespace, and allow rules only add to it: without the deny
+# rules every pod there reaches these apps.
+suite: books network policies
+templates:
+  - templates/network-policies/bindery.cnp.yaml
+  - templates/network-policies/bookorbit.cnp.yaml
+  - templates/network-policies/books-config.cnp.yaml
+  - templates/network-policies/prowlarr.cnp.yaml
+  - templates/network-policies/qbittorrent.cnp.yaml
+release:
+  name: kmm
+set:
+  bindery.enabled: true
+tests:
+  - it: keeps every pod of the namespace but the settings job out of Bindery
+    template: templates/network-policies/bindery.cnp.yaml
+    asserts:
+      - equal:
+          path: spec.endpointSelector
+          value: {matchLabels: {app: bindery}}
+      - equal:
+          path: spec.ingressDeny
+          value:
+            - fromEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [bindery-config]}
+  - it: keeps every pod of the namespace but the settings job out of BookOrbit
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set: &bookorbit
+      bookorbit.enabled: true
+      bookorbit.database.podLabels: {io.kubernetes.pod.namespace: db, cnpg.io/cluster: pg}
+    asserts:
+      - equal:
+          path: spec.endpointSelector
+          value: {matchLabels: {app: bookorbit}}
+      - equal:
+          path: spec.ingressDeny
+          value:
+            - fromEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [bookorbit-config]}
+  - it: admits a settings job to its app
+    template: templates/network-policies/bindery.cnp.yaml
+    set:
+      <<: *bookorbit
+      bindery.config.enabled: true
+      bookorbit.config.enabled: true
+    asserts:
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: bindery-config}}]
+            toPorts: [{ports: [{port: "8787", protocol: TCP}]}]
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: bookorbit-config}}]
+            toPorts: [{ports: [{port: "3000", protocol: TCP}]}]
+        template: templates/network-policies/bookorbit.cnp.yaml
+        documentIndex: 0
+  - it: admits only the gateway while there is no settings job and no scraper
+    templates:
+      - templates/network-policies/bindery.cnp.yaml
+      - templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set:
+      <<: *bookorbit
+      bindery.metrics.enabled: false
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+      - equal:
+          path: spec.ingress[0].fromEntities
+          value: [ingress]
+  # The deny rule still keeps out a scraper in the namespace of the release.
+  - it: admits the scraper to Bindery by its labels, from every other namespace
+    template: templates/network-policies/bindery.cnp.yaml
+    set:
+      bindery.metrics.scraperLabels: {app.kubernetes.io/name: vmagent}
+    asserts:
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints:
+              - matchLabels: {app.kubernetes.io/name: vmagent}
+                matchExpressions: [{key: io.kubernetes.pod.namespace, operator: Exists}]
+            toPorts: [{ports: [{port: "8787", protocol: TCP}]}]
+
+  - it: keeps Bindery away from every pod of the namespace but qBittorrent and Prowlarr, and from the open proxy there
+    template: templates/network-policies/bindery.cnp.yaml
+    asserts:
+      - equal:
+          path: spec.egressDeny
+          value:
+            - toEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [qbittorrent, prowlarr]}
+            - toEndpoints:
+                - matchLabels: {app: prowlarr}
+              toPorts: [{ports: [{port: "8191", protocol: TCP}]}]
+            - toEntities: [kube-apiserver]
+  - it: denies no port of Prowlarr without the sidecar
+    template: templates/network-policies/bindery.cnp.yaml
+    set:
+      prowlarr.flaresolverr.enabled: false
+    asserts:
+      - lengthEqual:
+          path: spec.egressDeny
+          count: 2
+  # An empty label map beside the namespace expression would admit every pod of the cluster.
+  - it: admits nobody for the metrics without labels to know them by
+    template: templates/network-policies/bindery.cnp.yaml
+    set:
+      bindery.metrics.scraperLabels: {app.kubernetes.io/name: null}
+    asserts:
+      - lengthEqual:
+          path: spec.ingress
+          count: 1
+      - equal:
+          path: spec.ingress[0].fromEntities
+          value: [ingress]
+  - it: opens the APIs of qBittorrent and Prowlarr to Bindery on both sides
+    template: templates/network-policies/bindery.cnp.yaml
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: qbittorrent}}]
+            toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: prowlarr}}]
+            toPorts: [{ports: [{port: "9696", protocol: TCP}]}]
+      - contains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: bindery}}
+        template: templates/network-policies/qbittorrent.cnp.yaml
+      - contains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: bindery}}
+        template: templates/network-policies/prowlarr.cnp.yaml
+  - it: keeps BookOrbit away from every pod of the namespace but its add-ons
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set: *bookorbit
+    asserts:
+      - equal:
+          path: spec.egressDeny
+          value:
+            - toEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [bookorbit-bnf, bookorbit-mangabaka]}
+            - toEntities: [kube-apiserver]
+  - it: opens the add-ons to BookOrbit
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set: *bookorbit
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: bookorbit-bnf}}]
+            toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: bookorbit-mangabaka}}]
+            toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+  - it: opens the database to BookOrbit by the labels of its pods and its port
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set:
+      <<: *bookorbit
+      bookorbit.database.port: 5433
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {io.kubernetes.pod.namespace: db, cnpg.io/cluster: pg}}]
+            toPorts: [{ports: [{port: "5433", protocol: TCP}]}]
+  - it: takes a database of the same namespace out of the deny rule by its app label
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set:
+      bookorbit.enabled: true
+      bookorbit.database.podLabels: {app: postgres}
+    asserts:
+      - equal:
+          path: spec.egressDeny[0].toEndpoints[0].matchExpressions[0].values
+          value: [bookorbit-bnf, bookorbit-mangabaka, postgres]
+  - it: refuses BookOrbit without the labels of its database pods
+    template: templates/network-policies/bookorbit.cnp.yaml
+    set:
+      bookorbit.enabled: true
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.database.podLabels is required
+
+  - it: refuses labels that name neither another namespace nor an app, because the deny rule would win
+    template: templates/network-policies/bookorbit.cnp.yaml
+    set:
+      bookorbit.enabled: true
+      bookorbit.database.podLabels: {cnpg.io/cluster: pg}
+    asserts:
+      - failedTemplate:
+          errorPattern: podLabels needs io.kubernetes.pod.namespace
+
+  - it: opens nothing for an add-on without hosts, because an empty list would open every host
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentSelector:
+      path: metadata.name
+      value: kmm-k8s-mediamanager-bookorbit-bnf
+    set:
+      <<: *bookorbit
+      bookorbit.metadataProviders.bnf.egressFQDNs: []
+    asserts:
+      - notExists:
+          path: spec.egress
+      - exists:
+          path: spec.egressDeny
+  - it: admits no unnamed source to qBittorrent and Prowlarr when no app of the chart uses them
+    templates:
+      - templates/network-policies/qbittorrent.cnp.yaml
+      - templates/network-policies/prowlarr.cnp.yaml
+    set:
+      bindery.enabled: false
+      radarr.enabled: false
+      sonarr.enabled: false
+      lidarr.enabled: false
+    asserts:
+      - notExists:
+          path: spec.ingress[*].fromEndpoints
+  - it: opens the metadata sites on port 443 only
+    template: templates/network-policies/bindery.cnp.yaml
+    set:
+      <<: *bookorbit
+      bindery.networkPolicy.egressFQDNs: [{matchName: api.example.test}]
+      bookorbit.networkPolicy.egressFQDNs: [{matchName: api.example.test}]
+    asserts:
+      - contains: &site-rule
+          path: spec.egress
+          content:
+            toFQDNs: [{matchName: api.example.test}]
+            toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+      - contains: *site-rule
+        template: templates/network-policies/bookorbit.cnp.yaml
+        documentIndex: 0
+  - it: opens nothing outside the cluster without metadata sites
+    templates:
+      - templates/network-policies/bindery.cnp.yaml
+      - templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    set:
+      <<: *bookorbit
+      bindery.networkPolicy.egressFQDNs: []
+      bookorbit.networkPolicy.egressFQDNs: []
+    asserts:
+      - exists:
+          path: spec.egress[0].toEndpoints
+      - notExists:
+          path: spec.egress[?(@.toPorts[0].ports[0].port == "443")]
+  - it: lets an add-on answer BookOrbit and reach its own source, nothing else
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentSelector:
+      path: metadata.name
+      value: kmm-k8s-mediamanager-bookorbit-bnf
+    set: *bookorbit
+    asserts:
+      - isSubset:
+          path: spec
+          content:
+            endpointSelector: {matchLabels: {app: bookorbit-bnf}}
+            ingress:
+              - fromEndpoints: [{matchLabels: {app: bookorbit}}]
+                toPorts: [{ports: [{port: "8080", protocol: TCP}]}]
+            ingressDeny:
+              - fromEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [bookorbit]}]}]
+            egress:
+              - toFQDNs: [{matchName: catalogue.bnf.fr}]
+                toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+            egressDeny:
+              - toEndpoints: [{}]
+              - toEntities: [kube-apiserver]
+  - it: lets the settings job of Bindery reach Bindery only, and nobody reach the job
+    template: templates/network-policies/books-config.cnp.yaml
+    set:
+      bindery.config.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isSubset:
+          path: spec
+          content:
+            endpointSelector: {matchLabels: {app: bindery-config}}
+            ingressDeny:
+              - fromEndpoints: [{}]
+              - fromEntities: [ingress]
+            egress:
+              - toEndpoints: [{matchLabels: {app: bindery}}]
+                toPorts: [{ports: [{port: "8787", protocol: TCP}]}]
+            egressDeny:
+              - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [bindery]}]}]
+              - toEntities: [kube-apiserver]
+  - it: lets the settings job of BookOrbit reach BookOrbit only, and nobody reach the job
+    template: templates/network-policies/books-config.cnp.yaml
+    set:
+      <<: *bookorbit
+      bookorbit.config.enabled: true
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isSubset:
+          path: spec
+          content:
+            endpointSelector: {matchLabels: {app: bookorbit-config}}
+            ingressDeny:
+              - fromEndpoints: [{}]
+              - fromEntities: [ingress]
+            egress:
+              - toEndpoints: [{matchLabels: {app: bookorbit}}]
+                toPorts: [{ports: [{port: "3000", protocol: TCP}]}]
+            egressDeny:
+              - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [bookorbit]}]}]
+              - toEntities: [kube-apiserver]

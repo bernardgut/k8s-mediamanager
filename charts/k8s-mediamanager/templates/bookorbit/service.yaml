@@ -1,0 +1,9 @@
+{{- if (.Values.bookorbit).enabled }}
+{{- include "k8s-mediamanager.service" (dict
+  "context" .
+  "component" "bookorbit"
+  "serviceType" .Values.bookorbit.service.type
+  "port" .Values.bookorbit.service.port
+  "nodePort" .Values.bookorbit.service.nodePort
+) }}
+{{- end }}

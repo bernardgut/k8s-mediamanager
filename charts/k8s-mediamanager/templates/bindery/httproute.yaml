@@ -1,0 +1,46 @@
+{{- if and (.Values.bindery).enabled .Values.bindery.ingress.enabled .Values.gateway.restricted.enabled }}
+{{- $v := .Values.bindery }}
+{{- $basePath := trimSuffix "/" $v.ingress.path }}
+{{- /* The metrics answer without a login; the feeds for readers and for Calibre are not used here. */}}
+{{- $closed := list "/metrics" "/opds" "/bridge" }}
+{{- /* WARNING: whoever calls the setup first becomes the administrator, so only the settings job may reach it. */}}
+{{- if include "k8s-mediamanager.books.configEnabled" (dict "context" . "app" "bindery") }}
+{{- $closed = prepend $closed "/api/v1/auth/setup" }}
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bindery
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bindery") | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Values.gateway.restricted.name }}
+      namespace: {{ .Values.gateway.restricted.namespace }}
+      {{- with .Values.gateway.restricted.sectionName }}
+      sectionName: {{ . }}
+      {{- end }}
+  hostnames:
+    - {{ .Values.gateway.restricted.hostname | quote }}
+  rules:
+    - matches:
+        {{- range $closed }}
+        - path:
+            type: PathPrefix
+            value: {{ $basePath }}{{ . }}
+        {{- end }}
+      filters:
+        - type: RequestRedirect
+          requestRedirect:
+            path:
+              type: ReplaceFullPath
+              replaceFullPath: {{ $basePath }}/
+            statusCode: 302
+    - matches:
+        - path:
+            type: PathPrefix
+            value: {{ $v.ingress.path }}
+      backendRefs:
+        - name: {{ include "k8s-mediamanager.fullname" . }}-bindery
+          port: {{ $v.service.port }}
+{{- end }}

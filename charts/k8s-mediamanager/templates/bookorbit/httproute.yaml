@@ -1,0 +1,12 @@
+{{- if and (.Values.bookorbit).enabled .Values.bookorbit.ingress.enabled .Values.gateway.restricted.enabled }}
+{{- include "k8s-mediamanager.httproute" (dict
+  "context" .
+  "component" "bookorbit"
+  "gatewayName" .Values.gateway.restricted.name
+  "gatewayNamespace" .Values.gateway.restricted.namespace
+  "sectionName" .Values.bookorbit.ingress.sectionName
+  "hostname" .Values.bookorbit.ingress.hostname
+  "path" "/"
+  "port" .Values.bookorbit.service.port
+) }}
+{{- end }}

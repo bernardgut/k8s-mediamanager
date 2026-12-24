@@ -196,15 +196,48 @@ media-{{ $volume }}
 {{- toJson $out -}}
 {{- end }}
 
-{{/* qBittorrent categories as a JSON list of {name, volume}: each *arr category saves on its app's dataVolume, */}}
-{{/* plus qbittorrent.extraCategories                                                                          */}}
+{{/* The apps that import what qBittorrent downloads, as a JSON list of {app, categories, library, server}: its       */}}
+{{/* categories, its library's sharedStorage.subPaths key, and the component that serves that library.                */}}
+{{- define "k8s-mediamanager.importers" -}}
+{{- toJson (list
+  (dict "app" "radarr" "categories" (list "radarr" "radarr-imported") "library" "movies" "server" "plex")
+  (dict "app" "sonarr" "categories" (list "tv-sonarr" "tv-sonarr-imported") "library" "tv" "server" "plex")
+  (dict "app" "lidarr" "categories" (list "lidarr") "library" "music" "server" "plex")
+  (dict "app" "bindery" "categories" (list "books" "audiobooks") "library" "books" "server" "bookorbit")
+) -}}
+{{- end }}
+
+{{/* Share limits as JSON {ratio, seedingMinutes, inactiveSeedingMinutes}, where -1 is no limit, also for a value    */}}
+{{/* that is missing. Accepts: .app, .limits                                                                       */}}
+{{- define "k8s-mediamanager.shareLimits" -}}
+{{- $out := dict -}}
+{{- range $key, $least := dict "ratio" 0.1 "seedingMinutes" 60 "inactiveSeedingMinutes" 60 -}}
+{{- $value := index $.limits $key -}}
+{{- if or (kindIs "invalid" $value) (lt (float64 $value) 0.0) -}}
+{{- $value = -1 -}}
+{{- else if lt (float64 $value) (float64 $least) -}}
+{{- fail (printf "%s.shareLimits.%s is %v: qBittorrent would delete a download before the app has imported it; use %v or more, or -1 for no limit" $.app $key $value $least) -}}
+{{- end -}}
+{{- /* A number, also when the values hold text: Bindery and the comparisons take nothing else. */ -}}
+{{- $_ := set $out $key (float64 $value) -}}
+{{- end -}}
+{{- toJson $out -}}
+{{- end }}
+
+{{/* qBittorrent categories as a JSON list of {name, volume, shareLimits}: an importer's categories save on its   */}}
+{{/* dataVolume and end at its own share limits, if it has any; plus qbittorrent.extraCategories                */}}
 {{- define "k8s-mediamanager.qbittorrent.categories" -}}
 {{- $v := .Values -}}
 {{- $out := list -}}
-{{- range list (list "radarr" "radarr") (list "radarr" "radarr-imported") (list "sonarr" "tv-sonarr") (list "sonarr" "tv-sonarr-imported") (list "lidarr" "lidarr") -}}
-{{- $app := index $v (index . 0) -}}
-{{- if $app.enabled -}}
-{{- $out = append $out (dict "name" (index . 1) "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $app.dataVolume "where" (printf "%s.dataVolume" (index . 0))))) -}}
+{{- range $importer := (include "k8s-mediamanager.importers" . | fromJsonArray) -}}
+{{- $app := index $v $importer.app -}}
+{{- if ($app).enabled -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $app.dataVolume "where" (printf "%s.dataVolume" $importer.app)) -}}
+{{- $limits := dict -}}
+{{- if $app.shareLimits }}{{ $limits = include "k8s-mediamanager.shareLimits" (dict "app" $importer.app "limits" $app.shareLimits) | fromJson }}{{ end -}}
+{{- range $importer.categories -}}
+{{- $out = append $out (dict "name" . "volume" $volume "shareLimits" $limits) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- range $i, $category := ($v.qbittorrent.extraCategories | default list) -}}
@@ -253,10 +286,11 @@ media-{{ $volume }}
 {{- end -}}
 {{- $_ := set $claims $volume.existingClaim $name -}}
 {{- end -}}
-{{- $importers := list "sonarr" "radarr" "lidarr" -}}
+{{- $importers := list -}}
+{{- range (include "k8s-mediamanager.importers" . | fromJsonArray) }}{{ $importers = append $importers .app }}{{ end -}}
 {{- range $app := $importers -}}
 {{- $values := index $v $app -}}
-{{- if $values.enabled -}}
+{{- if ($values).enabled -}}
 {{- $_ := include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $values.dataVolume "where" (printf "%s.dataVolume" $app)) -}}
 {{- range $i, $mount := ($values.extraDataMounts | default list) -}}
 {{- if not (and $mount.volume $mount.mountPath) -}}
@@ -281,7 +315,7 @@ media-{{ $volume }}
 {{- $extraCategories := list -}}
 {{- range $i, $category := ($v.qbittorrent.extraCategories | default list) -}}
 {{- if not (has (toString $category.app) $importers) -}}
-{{- fail (printf "qbittorrent.extraCategories[%d].app must be sonarr, radarr or lidarr (the app whose download client uses it)" $i) -}}
+{{- fail (printf "qbittorrent.extraCategories[%d].app must be one of %s (the app whose download client uses it)" $i (join ", " $importers)) -}}
 {{- end -}}
 {{- if not (index $v $category.app).enabled -}}
 {{- fail (printf "qbittorrent.extraCategories[%d].app %s is not enabled" $i $category.app) -}}
@@ -321,7 +355,8 @@ media-{{ $volume }}
 {{- fail (printf "%s.extraDataMounts[%d]: no qbittorrent.extraCategories entry of %s saves on volume %s" $app $i $app $volume) -}}
 {{- end -}}
 {{- end -}}
-{{- if and $v.transmission.enabled (or (ne $dataVolume "media") $values.extraDataMounts) -}}
+{{- /* The chart connects Bindery to qBittorrent only. */ -}}
+{{- if and $v.transmission.enabled (ne $app "bindery") (or (ne $dataVolume "media") $values.extraDataMounts) -}}
 {{- fail (printf "%s imports into a volume other than media, but Transmission only downloads to media" $app) -}}
 {{- end -}}
 {{- end -}}
@@ -355,11 +390,11 @@ media-{{ $volume }}
 {{- $libraryPaths = append $libraryPaths $library.mountPath -}}
 {{- end -}}
 {{- /* Every volume an app imports a library into must be visible in Plex: the library mount or an extra one. */ -}}
-{{- range list (list "movies" "radarr") (list "tv" "sonarr") (list "music" "lidarr") -}}
-{{- $library := index . 0 -}}
-{{- $app := index . 1 -}}
+{{- range (include "k8s-mediamanager.importers" . | fromJsonArray) -}}
+{{- $library := .library -}}
+{{- $app := .app -}}
 {{- $values := index $v $app -}}
-{{- if $values.enabled -}}
+{{- if and $values.enabled (eq .server "plex") -}}
 {{- $folder := trimSuffix "/" (index $v.sharedStorage.subPaths $library) -}}
 {{- $libraryVolume := include "k8s-mediamanager.volumeRef" (dict "volume" (get $libraryVolumes $library) "where" (printf "plex.libraryVolumes.%s" $library)) -}}
 {{- range (include "k8s-mediamanager.volumesShowing" (dict "app" $app "values" $values "folder" $folder) | fromJsonArray) -}}
@@ -392,6 +427,23 @@ media-{{ $volume }}
 {{- end -}}
 {{- end -}}
 {{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- if ($v.bookorbit).enabled -}}
+{{- if include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $v.sharedStorage.subPaths.downloads) | fromJsonArray -}}
+{{- fail (printf "bookorbit.mediaSubPaths shows the %s folder: BookOrbit writes into the files it sees and must not reach seeding torrents" $v.sharedStorage.subPaths.downloads) -}}
+{{- end -}}
+{{- range $i, $mount := ($v.bookorbit.mediaSubPaths | default list) -}}
+{{- if hasPrefix (printf "%s/" (trimSuffix "/" $v.sharedStorage.subPaths.downloads)) (include "k8s-mediamanager.subPath" $mount.subPath) -}}
+{{- fail (printf "bookorbit.mediaSubPaths[%d] is inside the %s folder: BookOrbit writes into the files it sees and must not reach seeding torrents" $i $v.sharedStorage.subPaths.downloads) -}}
+{{- end -}}
+{{- end -}}
+{{- if ($v.bindery).enabled -}}
+{{- $folder := trimSuffix "/" $v.sharedStorage.subPaths.books -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.bindery.dataVolume "where" "bindery.dataVolume") -}}
+{{- if not (has $volume (include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $folder) | fromJsonArray)) -}}
+{{- fail (printf "bindery files books in %s on volume %s, which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see the imports" $folder $volume) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

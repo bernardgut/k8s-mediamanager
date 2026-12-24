@@ -1,6 +1,6 @@
 {{- if .Values.prowlarr.enabled }}
 ---
-### PROWLARR — ingress from gateway + arr apps, egress to internet (indexers)
+### PROWLARR: ingress from gateway + arr apps + bindery, egress to internet (indexers)
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -18,23 +18,22 @@ spec:
         - ports:
             - port: {{ .Values.prowlarr.service.port | quote }}
               protocol: TCP
+    {{- $clients := list }}
+    {{- range $app := list "radarr" "sonarr" "lidarr" "bindery" }}
+    {{- if (index $.Values $app).enabled }}{{ $clients = append $clients $app }}{{ end }}
+    {{- end }}
+    {{- /* WARNING: an empty fromEndpoints beside a port admits every source. */}}
+    {{- if $clients }}
     - fromEndpoints:
-        {{- if .Values.radarr.enabled }}
+        {{- range $clients }}
         - matchLabels:
-            app: radarr
-        {{- end }}
-        {{- if .Values.sonarr.enabled }}
-        - matchLabels:
-            app: sonarr
-        {{- end }}
-        {{- if .Values.lidarr.enabled }}
-        - matchLabels:
-            app: lidarr
+            app: {{ . }}
         {{- end }}
       toPorts:
         - ports:
             - port: {{ .Values.prowlarr.service.port | quote }}
               protocol: TCP
+    {{- end }}
     {{- if .Values.prowlarr.metrics.enabled }}
     - fromEntities:
         - cluster

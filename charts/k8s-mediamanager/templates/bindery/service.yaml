@@ -1,0 +1,9 @@
+{{- if (.Values.bindery).enabled }}
+{{- include "k8s-mediamanager.service" (dict
+  "context" .
+  "component" "bindery"
+  "serviceType" .Values.bindery.service.type
+  "port" .Values.bindery.service.port
+  "nodePort" .Values.bindery.service.nodePort
+) }}
+{{- end }}

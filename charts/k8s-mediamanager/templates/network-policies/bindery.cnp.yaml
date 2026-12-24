@@ -1,0 +1,98 @@
+{{- if (.Values.bindery).enabled }}
+{{- $v := .Values.bindery }}
+---
+### BINDERY: ingress from gateway + settings job + Prometheus, egress to qbittorrent + prowlarr + metadata APIs
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bindery
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bindery") | nindent 4 }}
+spec:
+  description: >-
+    The namespace baseline admits all traffic inside the namespace and allow rules only add to it, so the deny rules
+    keep every other pod of the namespace out, and Bindery away from them.
+  endpointSelector:
+    matchLabels:
+      app: bindery
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- if include "k8s-mediamanager.books.configEnabled" (dict "context" . "app" "bindery") }}
+    - fromEndpoints:
+        - matchLabels:
+            app: bindery-config
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- /* WARNING: without labels the rule would admit every pod of the cluster. */}}
+    {{- if and $v.metrics.enabled $v.metrics.scraperLabels }}
+    - fromEndpoints:
+        - matchLabels:
+            {{- toYaml $v.metrics.scraperLabels | nindent 12 }}
+          matchExpressions:
+            - key: io.kubernetes.pod.namespace
+              operator: Exists
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- end }}
+  ingressDeny:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [bindery-config]
+  egress:
+    {{- if .Values.qbittorrent.enabled }}
+    - toEndpoints:
+        - matchLabels:
+            app: qbittorrent
+      toPorts:
+        - ports:
+            - port: {{ .Values.qbittorrent.service.webui.port | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- if .Values.prowlarr.enabled }}
+    - toEndpoints:
+        - matchLabels:
+            app: prowlarr
+      toPorts:
+        - ports:
+            - port: {{ .Values.prowlarr.service.port | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- with $v.networkPolicy.egressFQDNs }}
+    - toFQDNs:
+        {{- toYaml . | nindent 8 }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    {{- end }}
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [qbittorrent, prowlarr]
+    {{- if and .Values.prowlarr.enabled .Values.prowlarr.flaresolverr.enabled }}
+    # Prowlarr's sidecar opens any website for whoever asks, past the list of hosts above.
+    - toEndpoints:
+        - matchLabels:
+            app: prowlarr
+      toPorts:
+        - ports:
+            - port: {{ .Values.prowlarr.flaresolverr.port | quote }}
+              protocol: TCP
+    {{- end }}
+    - toEntities:
+        - kube-apiserver
+{{- end }}

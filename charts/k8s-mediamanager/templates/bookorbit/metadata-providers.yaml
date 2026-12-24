@@ -1,0 +1,71 @@
+{{- if (.Values.bookorbit).enabled }}
+{{- range $name, $provider := .Values.bookorbit.metadataProviders }}
+{{- if $provider.enabled }}
+{{- $component := printf "bookorbit-%s" $name }}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" $ }}-{{ $component }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" $component) | nindent 4 }}
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" $ "component" $component) | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" $ "component" $component) | nindent 8 }}
+    spec:
+      {{- /* The apps keep no state and ignore SIGTERM. */}}
+      terminationGracePeriodSeconds: 5
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- if $.Values.serviceAccount.create }}
+      serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" $ }}
+      {{- end }}
+      securityContext:
+        {{- include "k8s-mediamanager.podSecurityContext" $ | nindent 8 }}
+      containers:
+        - name: provider
+          securityContext:
+            {{- include "k8s-mediamanager.containerSecurityContext" $ | nindent 12 }}
+          env:
+            - name: PORT
+              value: "8080"
+            {{- with $provider.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          image: "{{ $provider.image.repository }}:{{ $provider.image.tag }}"
+          imagePullPolicy: {{ $provider.image.pullPolicy | default "IfNotPresent" }}
+          {{- with $provider.healthPath }}
+          readinessProbe:
+            httpGet:
+              path: {{ . }}
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: {{ . }}
+              port: 8080
+            periodSeconds: 30
+            timeoutSeconds: 10
+          {{- end }}
+          ports:
+            - name: provider
+              containerPort: 8080
+              protocol: TCP
+          resources:
+            {{- toYaml $provider.resources | nindent 12 }}
+      {{- with $provider.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+---
+{{ include "k8s-mediamanager.service" (dict "context" $ "component" $component "serviceType" "ClusterIP" "port" 8080 "ipFamilies" $provider.ipFamilies) }}
+{{- end }}
+{{- end }}
+{{- end }}

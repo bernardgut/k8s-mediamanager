@@ -1,0 +1,193 @@
+{{- if (.Values.bookorbit).enabled }}
+{{- $v := .Values.bookorbit }}
+{{- if not $v.existingSecret }}
+{{- fail "bookorbit.existingSecret is required: a Secret with the signing key, the setup token and the admin password (README \"What must exist first\")" }}
+{{- end }}
+{{- if not (and $v.database.host $v.database.existingSecret) }}
+{{- fail "bookorbit.database.host and bookorbit.database.existingSecret are required (README \"What must exist first\")" }}
+{{- end }}
+{{- $sslModes := list "" "disable" "no-verify" "prefer" "require" "verify-ca" "verify-full" }}
+{{- if not (has (toString ($v.database.sslMode | default "")) $sslModes) }}
+{{- fail (printf "bookorbit.database.sslMode %v is not one of %s: BookOrbit would send plain text without a word" $v.database.sslMode (join ", " (compact $sslModes))) }}
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bookorbit
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bookorbit") | nindent 4 }}
+spec:
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "bookorbit") | nindent 6 }}
+  template:
+    metadata:
+      annotations:
+        credentials/revision: {{ .Values.global.credentialsRevision | quote }}
+      labels:
+        {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "bookorbit") | nindent 8 }}
+    spec:
+      {{- /* A Service named postgres would otherwise set POSTGRES_PORT. */}}
+      enableServiceLinks: false
+      {{- if .Values.serviceAccount.create }}
+      serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+      {{- end }}
+      securityContext:
+        {{- include "k8s-mediamanager.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: bookorbit
+          securityContext:
+            {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: TZ
+              value: {{ .Values.global.timezone | quote }}
+            {{- /* The image's home directory is on the read-only root filesystem. */}}
+            - name: HOME
+              value: /tmp
+            {{- /* IPv6 and IPv4: the kubelet probes the pod's first address, which can be either. */}}
+            - name: HOST
+              value: "::"
+            - name: PORT
+              value: {{ $v.service.port | quote }}
+            - name: APP_URL
+              value: {{ printf "https://%s" $v.ingress.hostname | quote }}
+            - name: CLIENT_URL
+              value: {{ printf "https://%s" $v.ingress.hostname | quote }}
+            {{- with .Values.gateway.restricted.proxyCIDRs }}
+            - name: TRUST_PROXY
+              value: {{ join "," . | quote }}
+            {{- end }}
+            - name: POSTGRES_HOST
+              value: {{ $v.database.host | quote }}
+            - name: POSTGRES_PORT
+              value: {{ $v.database.port | quote }}
+            - name: POSTGRES_USER
+              value: {{ $v.database.user | quote }}
+            - name: POSTGRES_DB
+              value: {{ $v.database.name | quote }}
+            {{- with $v.database.sslMode }}
+            - name: PGSSLMODE
+              value: {{ . | quote }}
+            {{- end }}
+            - name: PGAPPNAME
+              value: bookorbit
+            - name: POSTGRES_PASSWORD_FILE
+              value: /secrets/database/{{ $v.database.existingSecretKey }}
+            - name: JWT_SECRET_FILE
+              value: /secrets/app/{{ $v.existingSecretKeys.jwtSecret }}
+            - name: SETUP_BOOTSTRAP_TOKEN_FILE
+              value: /secrets/app/{{ $v.existingSecretKeys.setupToken }}
+            {{- with $v.existingSecretKeys.encryptionKey }}
+            - name: BOOK_REQUEST_ENCRYPTION_KEY_FILE
+              value: /secrets/app/{{ . }}
+            {{- end }}
+            - name: BOOK_DOCK_PATH
+              value: {{ $v.dockPath | quote }}
+            {{- /* Folders a library may use. */}}
+            - name: LIBRARY_BROWSE_ROOT
+              value: /library
+            - name: NODE_MAX_OLD_SPACE_SIZE
+              value: {{ int $v.heapMegabytes | quote }}
+            {{- /* Bounds the cache of books without their narration to four times this size (2 GiB) instead of 8 GiB. */}}
+            - name: AUDIOLESS_EPUB_MAX_OUTPUT_BYTES
+              value: "536870912"
+            {{- /* The list of ready-made add-ons comes from GitHub, which the network policy blocks. */}}
+            - name: METADATA_PROVIDER_DIRECTORY_URL
+              value: "off"
+            {{- with $v.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          {{- /* The database migrations run before the port opens. */}}
+          startupProbe:
+            tcpSocket:
+              port: {{ $v.service.port }}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 120
+          {{- /* TCP on purpose: the health route fails with the database, and a restart does not fix that. */}}
+          livenessProbe:
+            tcpSocket:
+              port: {{ $v.service.port }}
+            periodSeconds: 30
+            timeoutSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /api/v1/health
+              port: {{ $v.service.port }}
+            periodSeconds: 15
+            timeoutSeconds: 10
+          ports:
+            - name: bookorbit-port
+              containerPort: {{ $v.service.port }}
+              protocol: TCP
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+            {{- /* The setup token only claims an empty instance, but the app does not start without it. */}}
+            - name: app-secrets
+              mountPath: /secrets/app
+              readOnly: true
+            - name: database-secret
+              mountPath: /secrets/database
+              readOnly: true
+            {{- include "k8s-mediamanager.validateDataVolumes" . }}
+            {{- $usedVolumes := list }}
+            {{- $dockMounted := false }}
+            {{- range $i, $mount := $v.mediaSubPaths }}
+            {{- $path := trimSuffix "/" $mount.mountPath }}
+            {{- if not (or (eq $path "/library") (hasPrefix "/library/" $path)) }}
+            {{- fail (printf "bookorbit.mediaSubPaths[%d]: BookOrbit only offers folders below /library, not %s" $i $path) }}
+            {{- end }}
+            {{- if or (eq $path $v.dockPath) (hasPrefix (printf "%s/" $path) $v.dockPath) }}{{ $dockMounted = true }}{{ end }}
+            {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $mount.volume "where" (printf "bookorbit.mediaSubPaths[%d].volume" $i)) }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" $ "volume" $volume "where" (printf "bookorbit.mediaSubPaths[%d]" $i)) }}
+              mountPath: {{ $mount.mountPath | quote }}
+              subPath: {{ $mount.subPath | quote }}
+            {{- $usedVolumes = append $usedVolumes $volume }}
+            {{- end }}
+            {{- if not $dockMounted }}
+            {{- fail (printf "bookorbit.dockPath %s is on no bookorbit.mediaSubPaths mount" $v.dockPath) }}
+            {{- end }}
+          {{- with $v.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- with include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" $usedVolumes) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "bookorbit" "persistence" $v.persistence) }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: {{ $v.tmpSizeLimit }}
+        {{- /* 288 = 0440: readable through fsGroup. */}}
+        - name: app-secrets
+          secret:
+            secretName: {{ $v.existingSecret }}
+            defaultMode: 288
+            items:
+              {{- range $key := list $v.existingSecretKeys.jwtSecret $v.existingSecretKeys.setupToken $v.existingSecretKeys.encryptionKey | compact }}
+              - key: {{ $key }}
+                path: {{ $key }}
+              {{- end }}
+        - name: database-secret
+          secret:
+            secretName: {{ $v.database.existingSecret }}
+            defaultMode: 288
+            items:
+              - key: {{ $v.database.existingSecretKey }}
+                path: {{ $v.database.existingSecretKey }}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

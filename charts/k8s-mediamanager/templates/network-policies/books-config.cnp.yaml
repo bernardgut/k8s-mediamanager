@@ -1,0 +1,38 @@
+{{- range $app := list "bindery" "bookorbit" }}
+{{- if include "k8s-mediamanager.books.configEnabled" (dict "context" $ "app" $app) }}
+---
+### {{ upper $app }} SETTINGS JOB: egress to {{ $app }} only
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" $ }}-{{ $app }}-config
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" (printf "%s-config" $app)) | nindent 4 }}
+spec:
+  description: The job holds the admin password; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: {{ $app }}-config
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            app: {{ $app }}
+      toPorts:
+        - ports:
+            - port: {{ (index $.Values $app).service.port | quote }}
+              protocol: TCP
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [{{ $app }}]
+    - toEntities:
+        - kube-apiserver
+{{- end }}
+{{- end }}

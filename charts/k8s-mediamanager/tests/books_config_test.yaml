@@ -1,0 +1,997 @@
+# The settings jobs of Bindery and BookOrbit, the states they write and the books alerts; books_apps_test.yaml has the
+# apps themselves.
+suite: books settings jobs
+templates:
+  - templates/NOTES.txt
+  - templates/books-config/configmaps.yaml
+  - templates/books-config/jobs.yaml
+  - templates/prowlarr/api-key.secret.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  bindery.enabled: true
+  bindery.existingSecret: bindery-login
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.config.enabled: true
+tests:
+  # A Job cannot change, so its name carries a hash of all it depends on. This pinned name therefore also changes with
+  # every edit of the script, the job template or a default setting: copy the new one from the failed test.
+  - it: names the run of Bindery after everything it depends on
+    template: templates/books-config/jobs.yaml
+    documentSelector: &bindery-job
+      path: spec.template.metadata.labels.app
+      value: bindery-config
+    asserts:
+      - isKind:
+          of: Job
+      - equal:
+          path: metadata.name
+          value: &bindery-run kmm-k8s-mediamanager-bindery-config-7ba3397e
+  - it: keeps the run when only the version of the chart changes
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    chart:
+      version: 99.0.0
+      appVersion: 99.0.0
+    asserts:
+      - equal:
+          path: metadata.labels["helm.sh/chart"]
+          value: k8s-mediamanager-99.0.0
+      - equal:
+          path: metadata.name
+          value: *bindery-run
+  - it: starts a new run for a changed setting
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    set:
+      bindery.config.settings: {default.media_type: ebook}
+    asserts:
+      - notEqual: &another-run
+          path: metadata.name
+          value: *bindery-run
+  - it: starts a new run for a new credentialsRevision
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    set:
+      global.credentialsRevision: "7"
+    asserts:
+      - notEqual: *another-run
+  - it: starts a new run for another image of the job
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    set:
+      global.pythonImage.tag: 3.99-alpine
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/library/python:3.99-alpine
+      - notEqual: *another-run
+  - it: keeps the names of the runs within the limits of Kubernetes
+    template: templates/books-config/jobs.yaml
+    set:
+      fullnameOverride: a-name-that-is-longer-than-the-sixty-three-characters-that-the-chart-keeps
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^[a-z0-9-]{1,54}-[0-9a-f]{8}$
+        documentSelector: *bindery-job
+      - matchRegex:
+          path: metadata.name
+          pattern: ^[a-z0-9-]{1,52}$
+        documentSelector: &bindery-cronjob
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: bindery-config
+
+  - it: fails at once on the exit codes that another try cannot fix
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: $..podFailurePolicy
+          value:
+            rules:
+              - action: FailJob
+                onExitCodes: {containerName: settings, operator: In, values: [2, 3, 4]}
+      - equal:
+          path: $..containers[0].name
+          value: settings
+      - equal:
+          path: $..restartPolicy
+          value: Never
+  - it: labels its pods without the release, so that no tool waits for a failed run
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.labels
+          value: {app: bindery-config}
+        documentSelector: *bindery-job
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels
+          value: {app: bindery-config}
+        documentSelector: *bindery-cronjob
+      - equal:
+          path: spec.template.metadata.labels
+          value: {app: bookorbit-config}
+        documentSelector: &bookorbit-job
+          path: spec.template.metadata.labels.app
+          value: bookorbit-config
+      - equal:
+          path: spec.jobTemplate.spec.template.metadata.labels
+          value: {app: bookorbit-config}
+        documentSelector: &bookorbit-cronjob
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: bookorbit-config
+      - matchRegexRaw:
+          pattern: '(?s)-l app=bindery-config.+-l app=bookorbit-config'
+        template: templates/NOTES.txt
+  - it: mounts no service account token
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: $..automountServiceAccountToken
+          value: false
+  - it: runs without privileges on a read-only root filesystem
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: $..containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - equal:
+          path: $..runAsNonRoot
+          value: true
+  - it: takes its resources from the app's config block
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.config.resources: {requests: {cpu: 11m, memory: 33Mi}, limits: {cpu: 510m, memory: 130Mi}}
+    asserts:
+      - equal: &own-resources
+          path: $..containers[0].resources
+          value: {requests: {cpu: 11m, memory: 33Mi}, limits: {cpu: 510m, memory: 130Mi}}
+        documentSelector: *bindery-job
+      - equal: *own-resources
+        documentSelector: *bindery-cronjob
+  - it: refreshes new books only in the daily run of BookOrbit
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - equal:
+          path: $..containers[0].args
+          value: [--refresh]
+        documentSelector: *bookorbit-cronjob
+      - equal: &sends-secrets
+          path: $..containers[0].args
+          value: [--send-secrets]
+        documentSelector: *bookorbit-job
+      - equal: *sends-secrets
+        documentSelector: *bindery-job
+      - notExists:
+          path: $..containers[0].args
+        documentSelector: *bindery-cronjob
+  - it: runs on the schedule of its app, in global.timezone
+    template: templates/books-config/jobs.yaml
+    set:
+      global.timezone: Europe/Paris
+      bindery.config.schedule: "5 3 * * *"
+      bookorbit.config.schedule: "6 4 * * *"
+    asserts:
+      - isSubset:
+          path: spec
+          content: {schedule: "5 3 * * *", timeZone: Europe/Paris}
+        documentSelector: *bindery-cronjob
+      - isSubset:
+          path: spec
+          content: {schedule: "6 4 * * *", timeZone: Europe/Paris}
+        documentSelector: *bookorbit-cronjob
+  - it: starts no daily run while the last one still works
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - equal: &no-overlap
+          path: spec.concurrencyPolicy
+          value: Forbid
+        documentSelector: *bindery-cronjob
+      - equal: *no-overlap
+        documentSelector: *bookorbit-cronjob
+  - it: renders no CronJob with an empty schedule
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.config.schedule: ""
+      bookorbit.config.schedule: ""
+    asserts:
+      - hasDocuments:
+          count: 2
+      - isKind:
+          of: Job
+  - it: runs the script of the chart with the state of its app
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - equal: &bindery-command
+          path: $..containers[0].command
+          value: [python3, -I, -B, /scripts/apply_config.py, --desired, /desired/bindery.json]
+        documentSelector: *bindery-job
+      - equal: *bindery-command
+        documentSelector: *bindery-cronjob
+      - equal:
+          path: $..containers[0].command
+          value: [python3, -I, -B, /scripts/apply_config.py, --desired, /desired/bookorbit.json]
+        documentSelector: *bookorbit-job
+      - matchRegex:
+          path: data["apply_config.py"]
+          pattern: ^#!/usr/bin/env python3
+        template: templates/books-config/configmaps.yaml
+        documentSelector:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-books-config-script
+      - exists:
+          path: data["bindery.json"]
+        template: templates/books-config/configmaps.yaml
+        documentSelector: &bindery-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bindery-config
+      - exists:
+          path: data["bookorbit.json"]
+        template: templates/books-config/configmaps.yaml
+        documentSelector: &bookorbit-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bookorbit-config
+  - it: renders nothing without settings as code
+    templates:
+      - templates/books-config/configmaps.yaml
+      - templates/books-config/jobs.yaml
+      - templates/prowlarr/api-key.secret.yaml
+    set:
+      bindery.config.enabled: false
+      bookorbit.config.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: renders nothing of an app without settings as code, nor the key of Prowlarr for BookOrbit
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.config.enabled: false
+    asserts:
+      - matchRegex:
+          path: metadata.name
+          pattern: ^kmm-k8s-mediamanager-bookorbit-config
+      - matchRegex:
+          path: metadata.name
+          pattern: ^kmm-k8s-mediamanager-(bookorbit-config|books-config-script)$
+        template: templates/books-config/configmaps.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/prowlarr/api-key.secret.yaml
+
+  # Secrets. A state names files only; each needs an item of the same name in the volume mounted at its folder.
+  - it: mounts every Secret the state of Bindery refers to, and no other
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    set:
+      bindery.existingSecretKeys.adminPassword: login-key
+      qbittorrent.config.auth: {existingSecret: qbittorrent-login, existingSecretKeys: {password: qbt-key}}
+      prowlarr.existingSecret: prowlarr-login
+      prowlarr.existingSecretKeys.apiKey: prowlarr-key
+      bindery.config.metadataSecret: book-metadata
+      bindery.config.metadataSecretKeys: {hardcover: hardcover-key, googleBooks: google-key}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '(?s)/secrets/admin/login-key".+/secrets/qbittorrent/qbt-key".+/secrets/prowlarr/prowlarr-key"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '(?s)"googlebooks[^}]+/secrets/metadata/google-key".+"hardcover[^}]+/secrets/metadata/hardcover-key"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: '(?s)("\$file".+){6}'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+            - {name: desired, mountPath: /desired, readOnly: true}
+            - {name: secret-admin, mountPath: /secrets/admin, readOnly: true}
+            - {name: secret-qbittorrent, mountPath: /secrets/qbittorrent, readOnly: true}
+            - {name: secret-prowlarr, mountPath: /secrets/prowlarr, readOnly: true}
+            - {name: secret-metadata, mountPath: /secrets/metadata, readOnly: true}
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - {name: scripts, configMap: {name: kmm-k8s-mediamanager-books-config-script, defaultMode: 292}}
+            - {name: desired, configMap: {name: kmm-k8s-mediamanager-bindery-config, defaultMode: 292}}
+            - name: secret-admin
+              secret: {secretName: bindery-login, defaultMode: 288, items: [{key: login-key, path: login-key}]}
+            - name: secret-qbittorrent
+              secret: {secretName: qbittorrent-login, defaultMode: 288, items: [{key: qbt-key, path: qbt-key}]}
+            - name: secret-prowlarr
+              secret: {secretName: prowlarr-login, defaultMode: 288, items: [{key: prowlarr-key, path: prowlarr-key}]}
+            - name: secret-metadata
+              secret:
+                secretName: book-metadata
+                defaultMode: 288
+                optional: true
+                items: [{key: google-key, path: google-key}, {key: hardcover-key, path: hardcover-key}]
+  - it: mounts every Secret the state of BookOrbit refers to, and no other
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bookorbit-job
+    set:
+      bookorbit.existingSecretKeys: {adminPassword: login-key, setupToken: setup-key}
+      bookorbit.config.metadataSecret: book-metadata
+      bookorbit.config.metadataSecretKeys: {comicvine: comics-key, google: google-key, hardcover: hc-key}
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?s)"password"[^}]+/secrets/admin/login-key".+"setupToken"[^}]+/secrets/admin/setup-key"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bookorbit-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?s)"comicvine"[^}]+/comics-key".+"google"[^}]+/google-key".+"hardcover"[^}]+/metadata/hc-key"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bookorbit-state
+      - notMatchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?s)("\$file".+){6}'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bookorbit-state
+      - equal:
+          path: spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: scripts, mountPath: /scripts, readOnly: true}
+            - {name: desired, mountPath: /desired, readOnly: true}
+            - {name: secret-admin, mountPath: /secrets/admin, readOnly: true}
+            - {name: secret-metadata, mountPath: /secrets/metadata, readOnly: true}
+      - equal:
+          path: spec.template.spec.volumes
+          value:
+            - {name: scripts, configMap: {name: kmm-k8s-mediamanager-books-config-script, defaultMode: 292}}
+            - {name: desired, configMap: {name: kmm-k8s-mediamanager-bookorbit-config, defaultMode: 292}}
+            - name: secret-admin
+              secret:
+                secretName: bookorbit-login
+                defaultMode: 288
+                items: [{key: login-key, path: login-key}, {key: setup-key, path: setup-key}]
+            - name: secret-metadata
+              secret:
+                secretName: book-metadata
+                defaultMode: 288
+                optional: true
+                items:
+                  - {key: comics-key, path: comics-key}
+                  - {key: google-key, path: google-key}
+                  - {key: hc-key, path: hc-key}
+  - it: runs without the metadata Secret or one of its keys, but not without the login
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.config.metadataSecret: book-metadata
+      bookorbit.config.metadataSecret: book-metadata
+    asserts:
+      - hasDocuments:
+          count: 4
+      - equal:
+          path: $..spec.volumes[?(@.name == "secret-metadata")].secret.optional
+          value: true
+      - exists:
+          path: $..spec.volumes[?(@.name == "secret-admin")].secret
+      - notExists:
+          path: $..spec.volumes[?(@.name == "secret-admin")].secret.optional
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '(?s)("/secrets/metadata/[^"]+",\s+"optional": true.+){2}'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?s)("/secrets/metadata/[^"]+",\s+"optional": true.+){3}'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bookorbit-state
+  - it: mounts the Secret that the chart renders with the key of Prowlarr
+    template: templates/prowlarr/api-key.secret.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-prowlarr-api-key
+      - equal:
+          path: data["api_key"]
+          value: fake-prowlarr-key
+          decodeBase64: true
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-prowlarr
+            secret:
+              secretName: kmm-k8s-mediamanager-prowlarr-api-key
+              defaultMode: 288
+              items: [{key: api_key, path: api_key}]
+        template: templates/books-config/jobs.yaml
+        documentSelector: *bindery-job
+  - it: renders no Secret when an existing one has the key of Prowlarr
+    template: templates/prowlarr/api-key.secret.yaml
+    set:
+      prowlarr.apiKey: CHANGEME-generate-a-random-32char-hex-key
+      prowlarr.existingSecret: prowlarr-login
+    asserts:
+      - hasDocuments:
+          count: 0
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "secret-prowlarr")].secret.secretName
+          value: prowlarr-login
+        template: templates/books-config/jobs.yaml
+        documentSelector: *bindery-job
+  - it: needs nothing of qBittorrent and Prowlarr while they are off
+    template: templates/books-config/jobs.yaml
+    documentSelector: *bindery-job
+    set:
+      qbittorrent.enabled: false
+      prowlarr.enabled: false
+      prowlarr.apiKey: CHANGEME-generate-a-random-32char-hex-key
+    asserts:
+      - equal:
+          path: spec.template.spec.volumes[?(@.secret)].name
+          value: secret-admin
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: '"(downloadClient|prowlarr)":'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
+
+  # Guards. A values error fails the first template Helm renders: the Secret with the key of Prowlarr, then the jobs.
+  - it: refuses the placeholder key of Prowlarr
+    template: templates/prowlarr/api-key.secret.yaml
+    set:
+      prowlarr.apiKey: CHANGEME-generate-a-random-32char-hex-key
+    asserts:
+      - failedTemplate: &no-prowlarr-key
+          errorPattern: set prowlarr.apiKey or prowlarr.existingSecret first
+  - it: refuses an empty key of Prowlarr
+    template: templates/prowlarr/api-key.secret.yaml
+    set:
+      prowlarr.apiKey: ""
+    asserts:
+      - failedTemplate: *no-prowlarr-key
+  - it: refuses a Bindery image that the script is not written for
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.image.tag: 0.0.1
+    asserts:
+      - failedTemplate:
+          errorPattern: 'bindery.config supports version [0-9.]+ only, the image tag is 0.0.1:'
+  - it: refuses a BookOrbit image that the script is not written for
+    template: templates/books-config/jobs.yaml
+    set:
+      bookorbit.image.tag: rolling
+    asserts:
+      - failedTemplate:
+          errorPattern: 'bookorbit.config supports version [0-9.]+ only, the image tag is rolling:'
+  - it: accepts any image without settings as code
+    template: templates/books-config/jobs.yaml
+    set:
+      bookorbit.config.enabled: false
+      bookorbit.image.tag: rolling
+    asserts:
+      - hasDocuments:
+          count: 2
+  - it: refuses an unknown mode
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.config.mode: dry-run
+    asserts:
+      - failedTemplate:
+          errorMessage: bindery.config.mode must be apply or plan, got dry-run
+  - it: refuses settings of Bindery without the Secret of its admin account
+    template: templates/books-config/jobs.yaml
+    set:
+      bindery.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: bindery.config needs bindery.existingSecret
+  - it: refuses settings of BookOrbit without the Secret of its admin account
+    template: templates/books-config/jobs.yaml
+    set:
+      bookorbit.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: bookorbit.config needs bookorbit.existingSecret
+  - it: refuses a library folder that is on no mount
+    template: templates/books-config/jobs.yaml
+    set:
+      bookorbit.config.libraries.Books.folders: [/library/books, /library/books2]
+    asserts:
+      - failedTemplate:
+          errorPattern: 'libraries.Books: the folder /library/books2 is on no bookorbit.mediaSubPaths mount'
+---
+suite: books settings
+templates:
+  - templates/books-config/configmaps.yaml
+  - templates/qbittorrent/configmap.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  qbittorrent.config.auth.password: fake-qbittorrent-password
+  bindery.enabled: true
+  bindery.existingSecret: bindery-login
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.config.enabled: true
+tests:
+  - it: refuses a key among the settings of Bindery
+    template: templates/books-config/configmaps.yaml
+    set:
+      bindery.config.settings: {hardcover.api_token: fake-token}
+    asserts:
+      - failedTemplate:
+          errorPattern: "bindery.config.settings.hardcover.api_token would be readable in a ConfigMap"
+  - it: refuses a cookie among the providers of BookOrbit
+    template: templates/books-config/configmaps.yaml
+    set:
+      bookorbit.config.providers.amazon: {enabled: true, cookie: fake-cookie}
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookorbit.config.providers.amazon holds a key or cookie"
+  - it: refuses a key among the providers of BookOrbit
+    template: templates/books-config/configmaps.yaml
+    set:
+      bookorbit.config.providers.google: {enabled: true, apiKey: fake-key}
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookorbit.config.providers.google holds a key or cookie"
+  - it: puts no secret value into a ConfigMap
+    template: templates/books-config/configmaps.yaml
+    asserts:
+      - hasDocuments:
+          count: 3
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: fake-
+      - notMatchRegex:
+          path: data["bookorbit.json"]
+          pattern: fake-
+  - it: reaches each app through its Service, Bindery below its URL base
+    template: templates/books-config/configmaps.yaml
+    set:
+      bindery.service.port: 8788
+      bindery.ingress.path: /shelf/
+      bookorbit.service.port: 3001
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"url": "http://kmm-k8s-mediamanager-bindery:8788/shelf"'
+        documentSelector: &bindery-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bindery-config
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"url": "http://kmm-k8s-mediamanager-bookorbit:3001"'
+        documentSelector: &bookorbit-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bookorbit-config
+  - it: connects Bindery to the qBittorrent of the chart
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      qbittorrent.service.webui.port: 8081
+      qbittorrent.config.auth.username: reader
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"host": "kmm-k8s-mediamanager-qbittorrent"'
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"port": 8081'
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"username": "reader"'
+  - it: files ebooks and audiobooks in categories that qBittorrent has
+    template: templates/books-config/configmaps.yaml
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"category": "books",\s+"categoryAudiobook": "audiobooks"'
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '(?s)"audiobooks": \{.+"books": \{'
+        template: templates/qbittorrent/configmap.yaml
+  - it: connects Bindery to the Prowlarr of the chart, below its URL base
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      prowlarr.service.port: 9697
+      prowlarr.ingress.path: /indexers/
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"url": "http://kmm-k8s-mediamanager-prowlarr:9697/indexers"'
+  - it: names no metadata key without the Secret that holds it
+    template: templates/books-config/configmaps.yaml
+    asserts:
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: secretSettings|/secrets/metadata/
+        documentSelector: *bindery-state
+      - notMatchRegex:
+          path: data["bookorbit.json"]
+          pattern: apiKey"|/secrets/metadata/
+        documentSelector: *bookorbit-state
+  - it: leaves out a metadata site whose key has no name in the Secret
+    template: templates/books-config/configmaps.yaml
+    documentSelector:
+      path: metadata.name
+      value: kmm-k8s-mediamanager-bindery-config
+    set:
+      bindery.config.metadataSecret: metadata-keys
+      bindery.config.metadataSecretKeys: {hardcover: hardcover_token, googleBooks: ""}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"\$file": "/secrets/metadata/hardcover_token"'
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: 'googlebooks|"/secrets/metadata/"'
+  - it: clears refused downloads unless told not to
+    template: templates/books-config/configmaps.yaml
+    documentSelector:
+      path: metadata.name
+      value: kmm-k8s-mediamanager-bindery-config
+    set:
+      bindery.config.clearRefused: false
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"clearRefused": false'
+  - it: passes the mode on
+    template: templates/books-config/configmaps.yaml
+    set:
+      bindery.config.mode: plan
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"mode": "plan"'
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"mode": "apply"'
+        documentSelector: *bookorbit-state
+  # Only the two leading spaces tell a block of the state from a key of the same name further down.
+  - it: hands every block of the config to the script
+    template: templates/books-config/configmaps.yaml
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '(?ms)^  "defaultMetadataProfile".+^  "defaultQualityProfile".+^  "indexerDefaults".+^  "indexers"'
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '(?ms)^  "metadataProfiles".+^  "qualityProfiles".+^  "settings"'
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?ms)^  "apiKeys".+^  "appSettings".+^  "autoFetch".+^  "libraries".+^  "metadata"'
+        documentSelector: *bookorbit-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?ms)^  "newUserLibraries".+^  "providers".+^  "refreshNewBooksDays".+^  "startingPermissions"'
+        documentSelector: *bookorbit-state
+  - it: passes a false, a zero and an empty list on instead of dropping them
+    template: templates/books-config/configmaps.yaml
+    set:
+      bindery.config.settings: {autoGrab.enabled: false}
+      bookorbit.config.refreshNewBooksDays: 0
+      bookorbit.config.startingPermissions: []
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"autoGrab.enabled": false'
+        documentSelector: *bindery-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"refreshNewBooksDays": 0'
+        documentSelector: *bookorbit-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"startingPermissions": \[\]'
+        documentSelector: *bookorbit-state
+
+  # Bindery copies the seed limits of Prowlarr to its indexers, where they would win over the limits of the category.
+  - it: gives the indexers of Bindery the share limits of its downloads
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.shareLimits: {ratio: 1.5, seedingMinutes: 600, inactiveSeedingMinutes: 700}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"inactiveSeedTimeMinutes": 700,\s+"seedRatio": 1\.5,\s+"seedTimeMinutes": 600\s+\}'
+  - it: takes the seeding time of an indexer away without a limit, because Bindery knows no -1 there
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.shareLimits: {ratio: -1, seedingMinutes: -1, inactiveSeedingMinutes: null}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"inactiveSeedTimeMinutes": null,\s+"seedRatio": -1,\s+"seedTimeMinutes": null\s+\}'
+  - it: takes share limits given as text for the numbers they are
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.shareLimits: {ratio: "1.5", seedingMinutes: "600", inactiveSeedingMinutes: "700"}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"inactiveSeedTimeMinutes": 700,\s+"seedRatio": 1.5,\s+"seedTimeMinutes": 600\s+\}'
+  - it: leaves the seeding of the indexers to Prowlarr without share limits
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.shareLimits: null
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"indexerDefaults": \{\s+"dailyQueryLimit": 200\s+\}'
+  - it: prefers a declared indexer default to the share limit
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.config.indexerDefaults: {seedRatio: 3}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"seedRatio": 3,\s+"seedTimeMinutes": 10080'
+
+  # Helm itself drops a null key that the chart knows, but keeps the null of one that only the user's files name.
+  - it: leaves out a library that is null, one of the chart or not
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-state
+    set:
+      bookorbit.config.libraries: {Manga: null, Poetry: null}
+    asserts:
+      - notMatchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"(Manga|Poetry)":'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?s)"BD": \{.+"Books": \{.+"Comics": \{.+"Own Books": \{'
+  # Kobo's helper runs scripts of the page in an engine with a known way out.
+  - it: keeps the provider for Kobo off
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-state
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"kobo": \{\s+"enabled": false\s+\}'
+  - it: starts a library from libraryDefaults
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-state
+    set:
+      bookorbit.config.libraries: &only-books {Own Books: null, Comics: null, Manga: null, BD: null}
+      bookorbit.config.libraryDefaults: {fileWriteCbxMaxFileSizeMb: 77, dock: {autoFinalizeThreshold: 70}}
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"fileWriteCbxMaxFileSizeMb": 77'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"dock": \{[^}]+"autoFinalizeThreshold": 70'
+  - it: prefers the own values of a library to libraryDefaults, even a false, a zero and an empty list
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-state
+    set:
+      bookorbit.config.libraryDefaults:
+        {fileRenameEnabled: true, fileWriteEpubMaxFileSizeMb: 9, metadataPrecedence: [embedded], dock: {enabled: true}}
+      bookorbit.config.libraries:
+        <<: *only-books
+        Books:
+          {fileRenameEnabled: false, fileWriteEpubMaxFileSizeMb: 0, metadataPrecedence: [], dock: {enabled: false}}
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"fileRenameEnabled": false'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"fileWriteEpubMaxFileSizeMb": 0,'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"metadataPrecedence": \[\]'
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"dock": \{[^}]+"enabled": false\s+\}'
+---
+suite: books alerts
+templates:
+  - templates/books-config/jobs.yaml
+  - templates/books-config/prometheusrule.yaml
+release:
+  name: kmm
+  namespace: media
+set:
+  fullnameOverride: kmm
+  global.prometheusRule.enabled: true
+  bindery.enabled: true
+  bindery.existingSecret: bindery-login
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.config.enabled: true
+tests:
+  - it: renders no alert without global.prometheusRule.enabled
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      global.prometheusRule.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: watches the imports, the scheduler and the download client of Bindery, and the settings jobs
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - lengthEqual:
+          path: spec.groups[0].rules
+          count: 4
+      - equal:
+          path: spec.groups[0].rules[0].alert
+          value: KmmBinderyImportStuck
+      - equal:
+          path: spec.groups[0].rules[1].alert
+          value: KmmBinderySchedulerStale
+      - equal:
+          path: spec.groups[0].rules[2].alert
+          value: KmmBinderyDownloadClientFailing
+      - equal:
+          path: spec.groups[0].rules[3].alert
+          value: KmmBooksSettingsStale
+  - it: waits for the daily run before it reports a stuck import, but only when that run clears them
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[0].for
+          value: 26h
+  - it: reports a stuck import sooner when no run clears refused downloads
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.config.clearRefused: false
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[0].for
+          value: 6h
+  - it: reports a stuck import sooner while the daily run only plans
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.config.mode: plan
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[0].for
+          value: 6h
+  # The success time lives in the memory of the process, so it is gone after the restart the alert asks for.
+  - it: goes on reporting a scheduler that never succeeds after a restart
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: 'or\s+max by \(namespace\) \(process_start_time_seconds\{namespace="media", service="kmm-bindery"\}'
+  - it: looks at the namespace of the release only, with every metric
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[*].expr
+          pattern: '^[^{]+(\{namespace="media"[^{]+)+$'
+      - notMatchRegex:
+          path: spec.groups[0].rules[*].expr
+          pattern: '(bindery|kube)_[a-z_]+[^a-z_{]'
+  - it: repeats only the alert about the daily runs daily
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[*].labels.severity
+          value: warning
+      - equal:
+          path: spec.groups[0].rules[3].labels.cadence
+          value: daily
+      - notExists:
+          path: spec.groups[0].rules[0:3].labels.cadence
+  - it: adds the declared labels to the rule
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      global.prometheusRule.labels: {release: my-prometheus}
+    asserts:
+      - equal:
+          path: metadata.labels.release
+          value: my-prometheus
+  - it: watches Bindery only while its metrics are scraped
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.metrics.serviceMonitor: false
+    asserts:
+      - equal:
+          path: spec.groups[0].rules[*].alert
+          value: KmmBooksSettingsStale
+
+  - it: names both CronJobs in the alert about stale settings
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: 'last_successful_time\{[^}]+cronjob=~"kmm-bindery-config\|kmm-bookorbit-config"\}'
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: 'cronjob_created\{[^}]+cronjob=~"kmm-bindery-config\|kmm-bookorbit-config"\}'
+      - equal:
+          path: metadata.name
+          value: kmm-bindery-config
+        template: templates/books-config/jobs.yaml
+        documentSelector:
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: bindery-config
+      - equal:
+          path: metadata.name
+          value: kmm-bookorbit-config
+        template: templates/books-config/jobs.yaml
+        documentSelector:
+          path: spec.jobTemplate.spec.template.metadata.labels.app
+          value: bookorbit-config
+  - it: names only the CronJob that exists in the alert about stale settings
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.config.schedule: ""
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: 'last_successful_time\{[^}]+cronjob=~"kmm-bookorbit-config"\}'
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: 'cronjob_created\{[^}]+cronjob=~"kmm-bookorbit-config"\}'
+      - equal:
+          path: metadata.name
+          value: kmm-bookorbit-config
+        template: templates/books-config/jobs.yaml
+        documentSelector: &cronjob
+          path: kind
+          value: CronJob
+  - it: shortens the release and not the app in the name of a CronJob, and in the alert alike
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      fullnameOverride: a-name-of-fifty-characters-that-is-cut-at-its-end
+    asserts:
+      - matchRegex:
+          path: spec.groups[0].rules[3].expr
+          pattern: 'that-is-bindery-config\|a-name-of-fifty-characters-that-is-bookorbit-config'
+      - isKind:
+          of: CronJob
+        template: templates/books-config/jobs.yaml
+        documentSelector:
+          path: metadata.name
+          value: a-name-of-fifty-characters-that-is-bookorbit-config
+  - it: renders no alert about stale settings without a CronJob
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.config.schedule: ""
+      bookorbit.config.schedule: ""
+    asserts:
+      - lengthEqual:
+          path: spec.groups[0].rules
+          count: 3
+      - notMatchRegex:
+          path: spec.groups[0].rules[*].alert
+          pattern: Settings
+  - it: renders no rule with neither metrics nor a CronJob
+    template: templates/books-config/prometheusrule.yaml
+    set:
+      bindery.metrics.enabled: false
+      bindery.config.schedule: ""
+      bookorbit.config.schedule: ""
+    asserts:
+      - hasDocuments:
+          count: 0

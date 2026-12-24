@@ -1,0 +1,3 @@
+{{- if (.Values.bindery).enabled }}
+{{- include "k8s-mediamanager.pvc" (dict "context" . "component" "bindery" "persistence" .Values.bindery.persistence) }}
+{{- end }}

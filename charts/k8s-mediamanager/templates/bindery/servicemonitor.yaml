@@ -1,0 +1,17 @@
+{{- if and (.Values.bindery).enabled .Values.bindery.metrics.enabled .Values.bindery.metrics.serviceMonitor }}
+{{- /* The app serves its metrics below its URL base, on the port of the UI; the port name is unique in the release. */}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bindery
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bindery") | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "k8s-mediamanager.selectorLabels" (dict "context" . "component" "bindery") | nindent 6 }}
+  endpoints:
+    - port: bindery-port
+      scheme: http
+      path: {{ trimSuffix "/" .Values.bindery.ingress.path }}/metrics
+{{- end }}

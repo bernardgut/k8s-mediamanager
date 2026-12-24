@@ -2,3 +2,15 @@ k8s-mediamanager has been installed.
 
 Enabled services will be available via Gateway API HTTPRoutes.
 Check the gateway configuration under 'gateway.restricted' and 'gateway.public' values.
+{{- $apps := list }}
+{{- range $app := list "bindery" "bookorbit" }}
+{{- if include "k8s-mediamanager.books.configEnabled" (dict "context" $ "app" $app) }}{{ $apps = append $apps $app }}{{ end }}
+{{- end }}
+{{- if $apps }}
+
+After each change, a job writes the settings of {{ join " and " $apps }}. By default Helm does not wait for it and does
+not report its failure. Read its log:
+{{- range $apps }}
+  kubectl logs -n {{ $.Release.Namespace }} -l app={{ . }}-config --tail=-1 --prefix
+{{- end }}
+{{- end }}

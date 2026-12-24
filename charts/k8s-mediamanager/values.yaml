@@ -19,14 +19,16 @@ global:
     repository: docker.io/alpine
     tag: "3.24"
     pullPolicy: IfNotPresent
-  # Init image with python3 for steps that derive files from mounted Secrets (qBittorrent WebUI hash).
+  # Image with python3: init steps that derive files from mounted Secrets (qBittorrent WebUI hash), and the settings
+  # jobs of Bindery and BookOrbit.
   pythonImage:
     repository: docker.io/library/python
     tag: "3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86"
     pullPolicy: IfNotPresent
   # Bump after changing a credential in its Secret: pods that read Secrets at start only roll on this.
   credentialsRevision: "0"
-  # PrometheusRule with the *arr health alerts; needs the prometheus-operator CRDs and exportarr metrics.
+  # PrometheusRules with the *arr health alerts, which need exportarr metrics, and those of the book apps, which need
+  # Bindery's metrics and kube-state-metrics; both need the prometheus-operator CRDs.
   prometheusRule:
     enabled: false
     labels: {}
@@ -60,6 +62,7 @@ sharedStorage:
     tv: media/tv
     movies: media/movies
     music: media/music
+    books: media/books
     downloads: downloads
 
 # More library volumes next to sharedStorage ("media"), each an existing claim laid out like sharedStorage.subPaths,
@@ -71,7 +74,7 @@ dataVolumes: {}
 # Gateway API configuration (replaces legacy Ingress)
 # ──────────────────────────────────────────────────────────────────────────────
 gateway:
-  # Restricted gateway for internal services (arr apps, qBittorrent WebUI)
+  # Restricted gateway for internal services (arr apps, qBittorrent WebUI, Bindery, BookOrbit)
   restricted:
     enabled: false
     name: "internal-gateway"
@@ -79,6 +82,10 @@ gateway:
     hostname: "k8s-mediamanager.k8s.test"
     # Gateway listener to attach to; empty attaches to every listener whose hostname matches.
     sectionName: ""
+    # Where the gateway's proxy connects from: Bindery and BookOrbit take the client address from its X-Forwarded-For
+    # header, for their login limits and logs. WARNING: with a pod CIDR every pod of the cluster can invent addresses
+    # and so get around the limits; the addresses of the proxies alone are tighter, if they stay the same.
+    proxyCIDRs: []
   # Public gateway for externally-accessible services (Plex)
   public:
     enabled: false
@@ -221,6 +228,11 @@ tautulli:
 prowlarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
+  # Secret with the same API key, for the settings job that hands it to Bindery; empty: the chart renders one from
+  # apiKey.
+  existingSecret: ""
+  existingSecretKeys:
+    apiKey: api_key
   instanceName: Prowlarr
 
   image:
@@ -518,6 +530,495 @@ lidarr:
       pullPolicy: IfNotPresent
     serviceMonitor: true
     port: 9090
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Bindery (ebooks and audiobooks: follows authors, searches, downloads and files; disabled by default)
+# ──────────────────────────────────────────────────────────────────────────────
+bindery:
+  enabled: false
+
+  image:
+    repository: ghcr.io/vavallee/bindery
+    # config is written for this version (README "Upgrading Bindery and BookOrbit").
+    tag: "1.57.0@sha256:6f07142bec247e27bcbfb764e3f10068f13ba80a879791e3119550e062fd247a"
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 8787
+    nodePort:
+
+  # Restricted-gateway route; the path is also the app's URL base.
+  ingress:
+    enabled: true
+    path: /bindery
+
+  # Secret with the password of the admin account; only the settings job mounts it.
+  existingSecret: ""
+  existingSecretKeys:
+    adminPassword: admin_password
+
+  # Database, its backups and covers.
+  persistence:
+    existingClaim: ""
+    size: 5Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    annotations:
+      helm.sh/resource-policy: keep
+
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "128Mi"
+    limits:
+      cpu: "1"
+      memory: "512Mi"
+
+  nodeSelector: {}
+  extraEnv:
+    # About 90 % of the memory limit, so the garbage collector acts before the kernel does.
+    - name: GOMEMLIMIT
+      value: 460MiB
+
+  # The whole dataVolume at this path, so imports are hardlinks; books and downloads are its sharedStorage.subPaths.
+  dataMountPath: /data
+  # The volume of the library and of the qBittorrent categories books and audiobooks: media or a dataVolumes key.
+  dataVolume: media
+
+  # qBittorrent deletes a finished book torrent and its files at the first limit reached (-1: no limit), because
+  # Bindery never does. The library keeps its hardlink; a download not imported by then is lost. WARNING: it applies to
+  # every torrent in the two categories. Queued ones collect no seeding time, so only the inactive limit ends them.
+  shareLimits:
+    ratio: -1
+    seedingMinutes: 10080
+    inactiveSeedingMinutes: 10080
+
+  networkPolicy:
+    # Cilium toFQDNs selectors reachable on 443: the metadata sites and their cover hosts.
+    egressFQDNs:
+      - matchName: openlibrary.org
+      - matchName: covers.openlibrary.org
+      - matchName: archive.org
+      - matchPattern: "*.us.archive.org"
+      - matchName: api.audnex.us
+      - matchName: api.audible.com
+      - matchName: m.media-amazon.com
+      - matchName: api.hardcover.app
+      - matchName: assets.hardcover.app
+      - matchName: www.googleapis.com
+      - matchName: books.google.com
+
+  metrics:
+    enabled: true
+    serviceMonitor: true
+    # Labels of the pods of other namespaces that may scrape: the metrics share the port of the UI.
+    scraperLabels:
+      app.kubernetes.io/name: prometheus
+
+  # Settings written through Bindery's API by a job after every change and daily, so a change made in the UI does
+  # not last; see README "Books: settings as code".
+  config:
+    # Off leaves every setting to the UI.
+    enabled: false
+    # plan logs the differences without writing them.
+    mode: apply
+    # Daily run, in global.timezone; empty turns it off.
+    schedule: "10 12 * * *"
+    # Created on an empty instance.
+    adminUsername: admin
+    # Optional Secret with keys of metadata sites; a site without a key stays unused. A key that leaves the Secret stays
+    # in Bindery, with a WARNING in the log of the job.
+    metadataSecret: ""
+    metadataSecretKeys:
+      hardcover: hardcover_token
+      googleBooks: google_books_api_key
+
+    # Bindery's own names and values (GET /bindery/api/v1/settings/descriptors lists them all).
+    settings:
+      # false stops every automatic search and grab.
+      autoGrab.enabled: true
+      # What following an author fetches: future, latest, all or none; the Add dialog can choose otherwise.
+      # WARNING: all wants every book of the author at once, in both formats, in the queue the other apps share.
+      author.default_monitor_mode: future
+      default.media_type: both
+      import.mode: hardlink
+      # Refuses, and never grabs again, a file whose title and author are those of another book.
+      import.ebook.content_check: block
+      import.audiobook.content_check: block
+      # WARNING: Bindery deletes and blocks for good a torrent that stands still at this age, even at 99 %.
+      stall.timeout_minutes: 10080
+      # Finds new books of followed authors (24h to 720h).
+      authors.discovery.interval: 168h
+      # The German national library: slow, and only useful for German books.
+      metadata.enrichers_disabled: dnb
+      backup.schedule: daily
+      backup.keep: 7
+      telemetry.enabled: false
+
+    # By name; formats in order of preference, others are refused. Profiles not listed stay as they are.
+    qualityProfiles:
+      Books:
+        formats: [epub, azw3, mobi, pdf, m4b, m4a, mp3]
+    # By name; allowedLanguages are ISO 639-2/B codes, [] allows every language. A profile with several prefers any of
+    # them over a release that names none, so use one profile per language and pick it per author.
+    metadataProfiles:
+      Standard:
+        allowedLanguages: [eng]
+    # What newly added authors get.
+    defaultQualityProfile: Books
+    defaultMetadataProfile: Standard
+
+    # Limits of the indexers Bindery takes from this chart's Prowlarr. A search that finds nothing costs at least 4
+    # queries per format and indexer, and an indexer that blocks Prowlarr is lost to the other apps too. The chart adds
+    # shareLimits, because a limit that Prowlarr sets for videos would end the seeding of a book.
+    indexerDefaults:
+      dailyQueryLimit: 200
+    # Per indexer name, e.g. {Some Indexer: {enabled: false}}.
+    indexers: {}
+    # Each run also clears finished downloads that can never be imported (fakes, archives, a wrong book, format or
+    # language): it blocks the release and deletes the torrent with its files. WARNING: without it, a title whose best
+    # release is a fake or an archive stays wanted for good, because no other one is tried.
+    clearRefused: true
+
+    resources:
+      requests:
+        cpu: "10m"
+        memory: "32Mi"
+      limits:
+        cpu: "500m"
+        memory: "128Mi"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# BookOrbit (library, reader and player for ebooks, audiobooks and comics; disabled by default)
+# ──────────────────────────────────────────────────────────────────────────────
+bookorbit:
+  enabled: false
+
+  image:
+    repository: ghcr.io/bookorbit/bookorbit
+    # config is written for this version. WARNING: migrations only go forward; dump the database before a bump.
+    tag: "3.13.0@sha256:35efa51e56a50dc37df2d864da497395f3900cf8dd747ce8d8dc12e721b3d898"
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 3000
+    nodePort:
+
+  # Restricted-gateway route on a hostname of its own: the app cannot be served under a path.
+  ingress:
+    enabled: true
+    hostname: "books.k8s.test"
+    # Gateway listener to attach to; empty attaches to every listener whose hostname matches.
+    sectionName: ""
+
+  # Secret with the token-signing key (16 characters or more), the token of the first setup and the password of the
+  # admin account (8 or more, with a digit, a capital and a small letter; only the settings job mounts it).
+  # encryptionKey, 64 hex digits, is needed only for metadata add-ons or download clients with credentials.
+  existingSecret: ""
+  existingSecretKeys:
+    jwtSecret: jwt_secret
+    setupToken: setup_token
+    adminPassword: admin_password
+    encryptionKey: ""
+
+  # PostgreSQL 16 or newer with the extensions uuid-ossp, pg_trgm, unaccent and vector; the user owns the database.
+  # WARNING: a database with LC_CTYPE C loses the authors of books whose name starts with an accented capital.
+  # WARNING: no PgBouncer in between: it rejects the statement_timeout the app sends when it connects.
+  database:
+    host: ""
+    port: 5432
+    name: bookorbit
+    user: bookorbit
+    # Empty or disable: plain text; no-verify: encrypted; prefer, require, verify-ca or verify-full: encrypted, and all
+    # four check the certificate.
+    sslMode: ""
+    existingSecret: ""
+    existingSecretKey: password
+    # Cilium endpoint labels of the PostgreSQL pods, e.g. {io.kubernetes.pod.namespace: db, cnpg.io/cluster: pg}.
+    podLabels: {}
+
+  # Covers, caches and uploads; the books stay on the data volumes.
+  persistence:
+    existingClaim: ""
+    size: 20Gi
+    storageClassName: ""
+    accessModes:
+      - ReadWriteOnce
+    annotations:
+      helm.sh/resource-policy: keep
+
+  resources:
+    requests:
+      cpu: "100m"
+      memory: "512Mi"
+    limits:
+      cpu: "2"
+      memory: "4Gi"
+  # Node.js heap; images, archives and ffmpeg need the rest of the memory limit.
+  heapMegabytes: 1536
+  # Holds every upload once more in full (config.appSettings.max_upload_size_mb).
+  tmpSizeLimit: 6Gi
+
+  nodeSelector: {}
+  extraEnv: []
+
+  # Library folders (volume: default media), one mount each. Books filed from the dock are moved, not copied, only
+  # when one mount holds both, e.g. [{mountPath: /library, volume: books, subPath: media}].
+  # WARNING: never mount the downloads: the app writes metadata into the files it sees.
+  mediaSubPaths:
+    - mountPath: /library/books
+      subPath: media/books
+    - mountPath: /library/own-books
+      subPath: media/own-books
+    - mountPath: /library/comics
+      subPath: media/comics
+    - mountPath: /library/dock
+      subPath: media/dock
+  # Drop folders for files added by hand, one per library below _libraries/; it must sit on a mount above.
+  dockPath: /library/dock
+
+  networkPolicy:
+    # Cilium toFQDNs selectors reachable on 443: the metadata sites and cover hosts of the providers that are on below
+    # or need only a key. Amazon, Goodreads and Kobo would need hosts of their own.
+    egressFQDNs:
+      - matchName: api.hardcover.app
+      - matchName: assets.hardcover.app
+      - matchName: www.googleapis.com
+      - matchName: books.google.com
+      - matchName: openlibrary.org
+      - matchName: covers.openlibrary.org
+      - matchName: archive.org
+      - matchPattern: "*.us.archive.org"
+      - matchName: itunes.apple.com
+      - matchPattern: "*.mzstatic.com"
+      - matchName: api.audible.com
+      - matchName: api.audnex.us
+      - matchName: m.media-amazon.com
+      - matchName: comicvine.gamespot.com
+      - matchName: mangabaka.org
+      - matchName: images.mangabaka.dev
+      - matchName: catalogue.bnf.fr
+      # Google's list of revoked keys, asked for when a phone registers with the official Android app.
+      - matchName: android.googleapis.com
+
+  # Metadata sources BookOrbit does not have built in, each a small stateless container, pinned because its answers end
+  # up in the library; egressFQDNs are its Cilium toFQDNs selectors on 443.
+  metadataProviders:
+    # Manga series.
+    mangabaka:
+      enabled: true
+      image:
+        repository: ghcr.io/bookorbit/mangabaka-provider
+        tag: "0.1.0@sha256:c9471def1965232be7934df81b0e8a4df1b9b471b92e74c378622490c6d34742"
+        pullPolicy: IfNotPresent
+      # The app listens on IPv4 only: no probe, because the kubelet uses the pod's first address, and an IPv4 Service.
+      healthPath: ""
+      ipFamilies: [IPv4]
+      egressFQDNs:
+        - matchName: api.mangabaka.org
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "16Mi"
+        limits:
+          cpu: "250m"
+          memory: "64Mi"
+    # The catalogue of the French national library.
+    bnf:
+      enabled: true
+      image:
+        repository: ghcr.io/bookorbit/bnf-provider
+        tag: "0.1.1@sha256:40fa6d9802e6bbd26b07a61e93bb1311dd4cb8949d49f75a284ff387562c6b21"
+        pullPolicy: IfNotPresent
+      healthPath: /health
+      ipFamilies: []
+      egressFQDNs:
+        - matchName: catalogue.bnf.fr
+      resources:
+        requests:
+          cpu: "10m"
+          memory: "64Mi"
+        limits:
+          cpu: "250m"
+          memory: "192Mi"
+
+  # Settings written through BookOrbit's API by a job after every change and daily, so a change made in the UI does
+  # not last; see README "Books: settings as code". Accounts, reading data and collections are not touched.
+  config:
+    # Off leaves every setting to the UI.
+    enabled: false
+    # plan logs the differences without writing them.
+    mode: apply
+    # Daily run, in global.timezone; empty turns it off.
+    schedule: "20 12 * * *"
+    # Created on an empty instance and used by the job; give people accounts of their own.
+    adminUsername: admin
+    adminEmail: admin@example.invalid
+    # Optional Secret with keys of metadata sites; without its key a provider stays off.
+    metadataSecret: ""
+    metadataSecretKeys:
+      hardcover: hardcover_token
+      google: google_books_api_key
+      comicvine: comicvine_api_key
+    # The daily run refreshes the metadata of books added in the last days and writes it into their files; 0: never.
+    refreshNewBooksDays: 2
+
+    appSettings:
+      allow_registration: false
+      # One more way in: readers sign in with a password of their own, sent with every request.
+      opds_enabled: false
+      # The network policy blocks the release check.
+      update_check_enabled: false
+      max_upload_size_mb: 2048
+    # Keys that people create for scripts: one more way in, without an end date if they choose so.
+    apiKeys:
+      enabled: false
+    # Preset for new accounts; reading and listening only need access to a library.
+    # WARNING: kobo_sync puts the token of the device into the URL, and with it into the pod log.
+    startingPermissions: [library_download, koreader_sync, notification_access]
+    # Library names, or all.
+    newUserLibraries: all
+
+    # Built-in providers; those not listed keep their state.
+    providers:
+      hardcover: {enabled: true}
+      google: {enabled: true}
+      openLibrary: {enabled: true}
+      itunes: {enabled: true}
+      audible: {enabled: true}
+      comicvine: {enabled: true}
+      # These are read from web pages, which break and block. WARNING: the helper for Kobo brings Js2Py along, which has
+      # a known way out of its sandbox (CVE-2024-28397).
+      amazon: {enabled: false}
+      goodreads: {enabled: false}
+      kobo: {enabled: false}
+
+    # Providers per field, in order; fields overrides single ones. They fill gaps and never replace a title or an
+    # author, because a provider may answer with a translation.
+    metadata:
+      providers: [hardcover, google, openLibrary, itunes]
+      fields:
+        audioCover: {providers: [audible, itunes]}
+        narrators: {providers: [audible]}
+        duration: {providers: [audible]}
+        abridged: {providers: [audible]}
+    # Looks up a new book as soon as its file appears.
+    autoFetch:
+      enabled: true
+      triggerOnImport: true
+
+    # Fields every library starts from; its own win.
+    libraryDefaults:
+      watch: true
+      # Finds what arrived while the pod was down.
+      autoScanCronExpression: "30 11 * * *"
+      # WARNING: file by file, watching takes the discs of an audiobook for books of their own; a library with
+      # one folder per book needs watch: false and a frequent scan (incremental, silent when nothing is new).
+      # The path below the library folder fills in what a file does not say about itself.
+      metadataPrecedence: [embedded, opfFile, regex]
+      fileWriteEnabled: true
+      fileWriteEpubMaxFileSizeMb: 200
+      fileWriteCbxEnabled: true
+      fileWriteCbxMaxFileSizeMb: 1000
+      # A rewritten audiobook uses its space twice while the torrent seeds.
+      fileWriteAudioEnabled: false
+      # WARNING: Bindery loses track of a file that BookOrbit renames.
+      fileRenameEnabled: false
+      # A file dropped into dockPath/_libraries/<library name> is filed at once when its own tags match those of a
+      # metadata site; the others wait for a click.
+      dock:
+        enabled: true
+        autoFinalizeEnabled: true
+        autoFinalizeThreshold: 85
+        autoFinalizeMetadataMode: safe_merge
+    # By name, with BookOrbit's own field names; metadata overrides the providers above for this library, and without it
+    # the library follows them. Set one to null to leave it out. The folders must exist.
+    libraries:
+      # Filled by Bindery alone: it would put its own copy beside a file added by hand, and deletes whole folders.
+      Books:
+        icon: BookOpen
+        displayOrder: 0
+        folders: [/library/books]
+        # An ebook and its audiobook in one folder are one title.
+        organizationMode: book_per_folder
+        watch: false
+        autoScanCronExpression: "*/15 * * * *"
+        # Author, title and year from Bindery's folders: <Author>/<Title (Year)>/<file>.
+        regexMetadata:
+          rules:
+            - pattern: '^(?<author>[^/]+)/(?<title>[^/]+?)(?:\s*\((?:(?<publishedYear>\d{4})|)\))?(?:/.+)$'
+              flags: u
+        dock:
+          enabled: false
+      # Books added by hand.
+      Own Books:
+        icon: BookPlus
+        displayOrder: 1
+        folders: [/library/own-books]
+        organizationMode: book_per_folder
+        watch: false
+        autoScanCronExpression: "*/15 * * * *"
+        fileNamingPattern: "<{authors:first}|Unknown Author>/<{title}|{originalFilename}>< ({year})>/{originalFilename}"
+        dock:
+          # The second format of a title joins the first.
+          autoJoin: true
+      Comics:
+        icon: BookImage
+        displayOrder: 2
+        folders: [/library/comics/us]
+        organizationMode: book_per_file
+        fileNamingPattern: "<{series}/>{originalFilename}"
+        # Series and number from <Series>/<Series> 012.cbz; the preset brings its own rules, the API wants one.
+        regexMetadata: {preset: folder_series, rules: [{pattern: '^(?<series>[^/]+)/', flags: u}]}
+        metadata:
+          providers: [comicvine]
+      Manga:
+        icon: BookImage
+        displayOrder: 3
+        folders: [/library/comics/manga]
+        organizationMode: book_per_file
+        fileNamingPattern: "<{series}/>{originalFilename}"
+        regexMetadata: {preset: folder_series, rules: [{pattern: '^(?<series>[^/]+)/', flags: u}]}
+        metadata:
+          providers: [mangabaka, comicvine]
+          fields:
+            # MangaBaka has one cover per series; the first page of the volume is better.
+            cover: {providers: []}
+      BD:
+        icon: BookImage
+        displayOrder: 4
+        folders: [/library/comics/bd]
+        organizationMode: book_per_file
+        fileNamingPattern: "<{series}/>{originalFilename}"
+        # The path comes first here, because BnF finds an album by its own title and not by a whole file name.
+        metadataPrecedence: [regex, embedded, opfFile]
+        # <Series>/<Series> - <Album> T01.cbz, or <Series>/<Series> T01 - <Album>.cbz for albums of three words and
+        # more: shorter ones keep the file name as title, or BnF answers with a novel of that name.
+        regexMetadata:
+          rules:
+            - pattern: '^(?:.*/)?(?<series>[^/]+)/(?<title>\k<series> - [^/]+?)\s+\(?t(?:ome)?\.?\s*0*(?<seriesIndex>\d{1,3}(?:[.,]\d)?)\)?(?:\s*[\[(][^\])/]*[\])])*$'
+              flags: iu
+            - pattern: '^(?:.*/)?(?<series>[^/]+)/[^/]*?(?<![\p{L}\p{N}])(?:t(?:ome)?\.?\s*)?0*(?<seriesIndex>\d{1,3}(?:[.,]\d)?)\s*[-–]\s*(?<title>[^/\s]+(?:\s+[^/\s(\[]+){2,})(?:\s*[\[(][^\])/]*[\])])*$'
+              flags: iu
+            - pattern: '^(?:.*/)?(?<series>[^/]+)/[^/]*?(?<![\p{L}\p{N}])(?:t|tome|vol|volume)\.?\s*0*(?<seriesIndex>\d{1,3}(?:[.,]\d)?)(?![\p{L}\p{N}])[^/]*$'
+              flags: iu
+            - pattern: '^(?:.*/)?(?<series>[^/]+)/(?:\k<series>\s*[-–]?\s*)?0*(?<seriesIndex>\d{1,3}(?:[.,]\d)?)(?![\p{L}\p{N}])[^/]*$'
+              flags: iu
+            - pattern: '^(?:.*/)?(?<series>[^/]+)/[^/]+$'
+              flags: iu
+        metadata:
+          providers: [bnf, google, comicvine]
+
+    resources:
+      requests:
+        cpu: "10m"
+        memory: "32Mi"
+      limits:
+        cpu: "500m"
+        memory: "128Mi"
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Transmission (torrent client — disabled by default)

@@ -1,0 +1,38 @@
+{{- range $app := list "bindery" "bookorbit" }}
+{{- if include "k8s-mediamanager.books.configEnabled" (dict "context" $ "app" $app) }}
+{{- $config := (index $.Values $app).config }}
+{{- $name := include "k8s-mediamanager.books.jobName" (dict "context" $ "app" $app) }}
+{{- $now := dict "context" $ "app" $app "args" (list "--send-secrets") }}
+{{- $daily := dict "context" $ "app" $app "args" (ternary (list "--refresh") list (eq $app "bookorbit")) }}
+{{- /* A Job cannot change, so its name carries a hash of everything the run depends on: a new run for each change. */}}
+{{- $hash := printf "%s\n%s\n%s\n%v" (include (printf "k8s-mediamanager.books.desiredState.%s" $app) $) ($.Files.Get "files/books/apply_config.py") (include "k8s-mediamanager.books.jobSpec" $now) $.Values.global.credentialsRevision | sha256sum | trunc 8 }}
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ $name }}-{{ $hash }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" (printf "%s-config" $app)) | nindent 4 }}
+spec:
+  {{- include "k8s-mediamanager.books.jobSpec" $now | nindent 2 }}
+{{- with $config.schedule }}
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ $name }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" (printf "%s-config" $app)) | nindent 4 }}
+spec:
+  schedule: {{ . | quote }}
+  timeZone: {{ $.Values.global.timezone | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      {{- include "k8s-mediamanager.books.jobSpec" $daily | nindent 6 }}
+{{- end }}
+{{- end }}
+{{- end }}

@@ -908,7 +908,7 @@ tests:
         - {name: tv-extra, volume: media}
     asserts:
       - failedTemplate:
-          errorPattern: 'qbittorrent.extraCategories\[0\].app must be sonarr, radarr or lidarr'
+          errorPattern: 'qbittorrent.extraCategories\[0\].app must be one of radarr, sonarr, lidarr, bindery'
   - it: refuses an extra category of a disabled app
     template: templates/sonarr/deployment.yaml
     set:

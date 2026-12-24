@@ -1,0 +1,129 @@
+{{- if (.Values.bindery).enabled }}
+{{- $v := .Values.bindery }}
+{{- $basePath := trimSuffix "/" $v.ingress.path }}
+{{- $dataPath := trimSuffix "/" $v.dataMountPath }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bindery
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bindery") | nindent 4 }}
+spec:
+  {{- /* One SQLite file and an in-process scheduler: a second pod would corrupt the queue. */}}
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "bindery") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "bindery") | nindent 8 }}
+    spec:
+      {{- /* The app lets requests and running jobs end for up to 30 s, then waits for the scheduler. */}}
+      terminationGracePeriodSeconds: 60
+      enableServiceLinks: false
+      {{- if .Values.serviceAccount.create }}
+      serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+      {{- end }}
+      securityContext:
+        {{- include "k8s-mediamanager.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: bindery
+          securityContext:
+            {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 12 }}
+          env:
+            - name: TZ
+              value: {{ .Values.global.timezone | quote }}
+            {{- /* Checked at start against the pod's user; a mismatch stops the app instead of failing imports later. */}}
+            - name: BINDERY_PUID
+              value: {{ .Values.global.puid | quote }}
+            - name: BINDERY_PGID
+              value: {{ .Values.global.pgid | quote }}
+            - name: BINDERY_PORT
+              value: {{ $v.service.port | quote }}
+            - name: BINDERY_URL_BASE
+              value: {{ $basePath | quote }}
+            - name: BINDERY_DATA_DIR
+              value: /config
+            - name: BINDERY_DB_PATH
+              value: /config/bindery.db
+            {{- /* No BINDERY_AUDIOBOOK_DIR: audiobooks share the ebook's folder, which readers show as one title. */}}
+            - name: BINDERY_LIBRARY_DIR
+              value: {{ printf "%s/%s" $dataPath (trimSuffix "/" .Values.sharedStorage.subPaths.books) | quote }}
+            {{- $downloads := printf "%s/%s" $dataPath (trimSuffix "/" .Values.sharedStorage.subPaths.downloads) }}
+            - name: BINDERY_DOWNLOAD_DIR
+              value: {{ $downloads | quote }}
+            {{- /* qBittorrent reports its own path of the downloads folder. */}}
+            - name: BINDERY_DOWNLOAD_PATH_REMAP
+              value: {{ printf "%s:%s" (include "k8s-mediamanager.downloadsMountPath" (include "k8s-mediamanager.volumeRef" (dict "volume" $v.dataVolume "where" "bindery.dataVolume"))) $downloads | quote }}
+            {{- /* A full volume also blocks the next upgrade, which backs up the database first. */}}
+            - name: BINDERY_IMAGE_CACHE_MAX_MB
+              value: "1024"
+            {{- /* The gateway terminates TLS and forwards plain HTTP. */}}
+            - name: BINDERY_COOKIE_SECURE
+              value: always
+            {{- with .Values.gateway.restricted.proxyCIDRs }}
+            - name: BINDERY_TRUSTED_PROXY
+              value: {{ join "," . | quote }}
+            {{- end }}
+            {{- /* The setting telemetry.enabled comes after the first start, which already sends a report. */}}
+            - name: BINDERY_TELEMETRY_DISABLED
+              value: "true"
+            {{- with $v.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+          imagePullPolicy: {{ $v.image.pullPolicy }}
+          {{- /* 5 min for the backup and the database migrations after an image bump. */}}
+          startupProbe:
+            httpGet:
+              path: {{ $basePath }}/api/v1/health
+              port: {{ $v.service.port }}
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 60
+          livenessProbe:
+            httpGet:
+              path: {{ $basePath }}/api/v1/health
+              port: {{ $v.service.port }}
+            periodSeconds: 30
+            timeoutSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: {{ $basePath }}/api/v1/health/ready
+              port: {{ $v.service.port }}
+            periodSeconds: 30
+            timeoutSeconds: 10
+          ports:
+            - name: bindery-port
+              containerPort: {{ $v.service.port }}
+              protocol: TCP
+          volumeMounts:
+            - name: config
+              mountPath: /config
+            - name: tmp
+              mountPath: /tmp
+            {{- include "k8s-mediamanager.validateDataVolumes" . }}
+            {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.dataVolume "where" "bindery.dataVolume") }}
+            - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" . "volume" $volume "where" "bindery.dataVolume") }}
+              mountPath: {{ $v.dataMountPath | quote }}
+          {{- with $v.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+      volumes:
+        {{- with include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" (list $volume)) | trim }}
+        {{- . | nindent 8 }}
+        {{- end }}
+        - name: config
+          persistentVolumeClaim:
+            claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "bindery" "persistence" $v.persistence) }}
+        - name: tmp
+          emptyDir: {}
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

@@ -1,0 +1,137 @@
+{{- if (.Values.bookorbit).enabled }}
+{{- $v := .Values.bookorbit }}
+{{- $addons := list }}
+{{- range $name, $provider := ($v.metadataProviders | default dict) }}
+{{- if $provider.enabled }}{{ $addons = append $addons (printf "bookorbit-%s" $name) }}{{ end }}
+{{- end }}
+---
+### BOOKORBIT: ingress from gateway + settings job, egress to its database + metadata add-ons + metadata APIs
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-bookorbit
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bookorbit") | nindent 4 }}
+spec:
+  description: >-
+    The namespace baseline admits all traffic inside the namespace and allow rules only add to it, so the deny rules
+    keep every other pod of the namespace out, and BookOrbit away from them: it downloads covers from any address a
+    metadata site names, and an administrator can install plugins that run in its process.
+  endpointSelector:
+    matchLabels:
+      app: bookorbit
+  ingress:
+    - fromEntities:
+        - ingress
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- if include "k8s-mediamanager.books.configEnabled" (dict "context" . "app" "bookorbit") }}
+    - fromEndpoints:
+        - matchLabels:
+            app: bookorbit-config
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- end }}
+  ingressDeny:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [bookorbit-config]
+  egress:
+    {{- if not $v.database.podLabels }}
+    {{- fail "bookorbit.database.podLabels is required: the network policy opens the database by the labels of its pods" }}
+    {{- end }}
+    {{- if not (or (hasKey $v.database.podLabels "io.kubernetes.pod.namespace") (hasKey $v.database.podLabels "app")) }}
+    {{- fail "bookorbit.database.podLabels needs io.kubernetes.pod.namespace, or for a database in this namespace its app label, which the deny rule has to spare" }}
+    {{- end }}
+    - toEndpoints:
+        - matchLabels:
+            {{- toYaml $v.database.podLabels | nindent 12 }}
+      toPorts:
+        - ports:
+            - port: {{ $v.database.port | quote }}
+              protocol: TCP
+    {{- range $addons }}
+    - toEndpoints:
+        - matchLabels:
+            app: {{ . }}
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+    {{- end }}
+    {{- with $v.networkPolicy.egressFQDNs }}
+    - toFQDNs:
+        {{- toYaml . | nindent 8 }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    {{- end }}
+  egressDeny:
+    {{- /* A database in this namespace is one more exception. */}}
+    {{- $allowed := $addons }}
+    {{- with index $v.database.podLabels "app" }}{{ $allowed = append $allowed . }}{{ end }}
+    - toEndpoints:
+        {{- if $allowed }}
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: {{ toJson $allowed }}
+        {{- else }}
+        - {}
+        {{- end }}
+    - toEntities:
+        - kube-apiserver
+{{- range $name, $provider := ($v.metadataProviders | default dict) }}
+{{- if $provider.enabled }}
+---
+### BOOKORBIT METADATA ADD-ON {{ $name }}: ingress from bookorbit, egress to its source
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" $ }}-bookorbit-{{ $name }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" (printf "bookorbit-%s" $name)) | nindent 4 }}
+spec:
+  description: The add-on only answers BookOrbit; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: bookorbit-{{ $name }}
+  ingress:
+    - fromEndpoints:
+        - matchLabels:
+            app: bookorbit
+      toPorts:
+        - ports:
+            - port: "8080"
+              protocol: TCP
+  ingressDeny:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [bookorbit]
+  {{- /* WARNING: an empty toFQDNs beside a port admits every destination. */}}
+  {{- with $provider.egressFQDNs }}
+  egress:
+    - toFQDNs:
+        {{- toYaml . | nindent 8 }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+  {{- end }}
+  egressDeny:
+    - toEndpoints:
+        - {}
+    - toEntities:
+        - kube-apiserver
+{{- end }}
+{{- end }}
+{{- end }}

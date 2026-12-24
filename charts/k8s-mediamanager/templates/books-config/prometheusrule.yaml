@@ -1,0 +1,84 @@
+{{- $metrics := and (.Values.bindery).enabled .Values.bindery.metrics.enabled .Values.bindery.metrics.serviceMonitor }}
+{{- $clears := and (include "k8s-mediamanager.books.configEnabled" (dict "context" . "app" "bindery")) .Values.bindery.config.clearRefused .Values.bindery.config.schedule (ne (toString .Values.bindery.config.mode) "plan") }}
+{{- $jobs := list }}
+{{- range $app := list "bindery" "bookorbit" }}
+{{- if and (include "k8s-mediamanager.books.configEnabled" (dict "context" $ "app" $app)) (index $.Values $app).config.schedule }}
+{{- $jobs = append $jobs (include "k8s-mediamanager.books.jobName" (dict "context" $ "app" $app)) }}
+{{- end }}
+{{- end }}
+{{- if and .Values.global.prometheusRule.enabled (or $metrics $jobs) }}
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-books
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "monitoring") | nindent 4 }}
+    {{- with .Values.global.prometheusRule.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+spec:
+  groups:
+    - name: kmm-books
+      rules:
+        {{- if $metrics }}
+        # Bindery's scheduler reports success even when an import failed, so only the queue shows it.
+        - alert: KmmBinderyImportStuck
+          expr: >-
+            sum by (namespace) (
+              bindery_queue_items{namespace="{{ .Release.Namespace }}", state=~"importFailed|importBlocked|importHeld"}
+            ) > 0
+          {{- if $clears }}
+          # The daily settings run clears what can never be imported, so only what it leaves needs a person.
+          for: 26h
+          {{- else }}
+          for: 6h
+          {{- end }}
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Bindery: {{`{{ $value }}`}} finished downloads are not imported'
+            description: 'qBittorrent deletes them when their seeding time ends. The Queue page of Bindery names the reason, for example a pack of several books, a title it cannot match or a fault of its paths.'
+        - alert: KmmBinderySchedulerStale
+          {{- /* After a restart there is no success time until the first good check, so the start counts instead. */}}
+          expr: >-
+            time() - (
+              max by (namespace) (bindery_scheduler_last_success_timestamp_seconds{namespace="{{ .Release.Namespace }}", exported_job="check-downloads"})
+              or
+              max by (namespace) (process_start_time_seconds{namespace="{{ .Release.Namespace }}", service="{{ include "k8s-mediamanager.fullname" . }}-bindery"})
+            ) > 3600
+          for: 15m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Bindery has not looked at its downloads for an hour'
+            description: 'Finished books are not imported while this lasts. Restart the Bindery pod, and read its log if the alert stays.'
+        - alert: KmmBinderyDownloadClientFailing
+          expr: >-
+            sum by (namespace) (rate(bindery_download_client_requests_total{namespace="{{ .Release.Namespace }}", result!="ok"}[10m]))
+              / sum by (namespace) (rate(bindery_download_client_requests_total{namespace="{{ .Release.Namespace }}"}[10m])) > 0.5
+          # Rides out a restart of qBittorrent.
+          for: 30m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Bindery: most requests to qBittorrent have failed for 30 min'
+            description: 'Books are neither grabbed nor imported. A wrong password also ends here: qBittorrent bans an address for an hour after five failed logins.'
+        {{- end }}
+        {{- if $jobs }}
+        - alert: KmmBooksSettingsStale
+          {{- /* A CronJob that never succeeded has no success time, so its age counts instead. */}}
+          expr: >-
+            time() - (
+              max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{namespace="{{ .Release.Namespace }}", cronjob=~"{{ join "|" $jobs }}"})
+              or
+              max by (namespace, cronjob) (kube_cronjob_created{namespace="{{ .Release.Namespace }}", cronjob=~"{{ join "|" $jobs }}"})
+            ) > 2 * 86400
+          for: 1h
+          labels:
+            severity: warning
+            cadence: daily
+          annotations:
+            summary: '{{`{{ $labels.cronjob }}`}}: no successful run for two days'
+            description: 'The declared settings are no longer enforced in the app. Without its daily run, Bindery does not clear refused downloads, and BookOrbit does not write what it looked up into the files of new books. The log of the last run names the step that fails.'
+        {{- end }}
+{{- end }}
