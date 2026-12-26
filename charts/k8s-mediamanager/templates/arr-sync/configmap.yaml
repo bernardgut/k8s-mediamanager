@@ -1,0 +1,14 @@
+{{- if (.Values.arrSync).enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-arr-sync
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "arr-sync") | nindent 4 }}
+data:
+  {{- /* No secret in here: the desired state names Secret files with {"$file": ...}. */}}
+  desired.json: |
+    {{- include "k8s-mediamanager.arrSync.desiredState" . | fromJson | toPrettyJson | nindent 4 }}
+  arr_sync.py: |
+    {{- .Files.Get "files/arr-sync/arr_sync.py" | nindent 4 }}
+{{- end }}

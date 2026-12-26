@@ -1,4 +1,4 @@
-{{- if .Values.qbittorrent.enabled }}
+{{- if and .Values.qbittorrent.enabled (ne (toString .Values.qbittorrent.service.peer.enabled) "false") }}
 apiVersion: v1
 kind: Service
 metadata:

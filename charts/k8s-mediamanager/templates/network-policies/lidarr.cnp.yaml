@@ -1,6 +1,6 @@
 {{- if .Values.lidarr.enabled }}
 ---
-### LIDARR — ingress from gateway + prowlarr + cleanuparr, egress to qbittorrent + metadata APIs
+### LIDARR: ingress from gateway + prowlarr + cleanuparr, egress to qbittorrent, plex + its metadata server
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -63,19 +63,24 @@ spec:
             - port: {{ .Values.prowlarr.service.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- if .Values.plex.enabled }}
+    - toEndpoints:
+        - matchLabels:
+            app: plex
+      toPorts:
+        - ports:
+            - port: {{ .Values.plex.service.port | quote }}
+              protocol: TCP
+    {{- end }}
     - toFQDNs:
-        - matchName: "musicbrainz.org"
-        - matchPattern: "*.musicbrainz.org"
-        - matchName: "lidarr.audio"
+        {{- /* Metadata, covers, the clock check, and the token check of the Plex connection. No GitHub: plugins and
+        updates come from there. */}}
         - matchPattern: "*.lidarr.audio"
-        - matchName: "coverartarchive.org"
-        - matchPattern: "*.coverartarchive.org"
-        - matchName: "fanart.tv"
-        - matchPattern: "*.fanart.tv"
-        - matchName: "servarr.com"
-        - matchPattern: "*.servarr.com"
-        - matchName: "api.github.com"
-        - matchName: "github.com"
+        - matchName: "lidarr.servarr.com"
+        - matchName: "plex.tv"
+        {{- with (.Values.lidarr.networkPolicy).egressFQDNs }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
       toPorts:
         - ports:
             - port: "443"

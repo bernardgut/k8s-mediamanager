@@ -1,0 +1,47 @@
+{{- if (.Values.arrSync).enabled }}
+{{- $apps := keys .Values.arrSync.apps | sortAlpha }}
+---
+### ARR-SYNC: no ingress, egress to the APIs it keeps in order
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-arr-sync
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "arr-sync") | nindent 4 }}
+spec:
+  description: The job holds the keys of several apps; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: arr-sync
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    {{- range $apps }}
+    - toEndpoints:
+        - matchLabels:
+            app: {{ . }}
+      toPorts:
+        - ports:
+            - port: {{ (index $.Values .).service.port | quote }}
+              protocol: TCP
+    {{- end }}
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: {{ $apps | toJson }}
+    {{- if and (has "prowlarr" $apps) ($.Values.prowlarr.flaresolverr).enabled }}
+    # Prowlarr's sidecar opens any website for whoever asks.
+    - toEndpoints:
+        - matchLabels:
+            app: prowlarr
+      toPorts:
+        - ports:
+            - port: {{ $.Values.prowlarr.flaresolverr.port | quote }}
+              protocol: TCP
+    {{- end }}
+{{- end }}

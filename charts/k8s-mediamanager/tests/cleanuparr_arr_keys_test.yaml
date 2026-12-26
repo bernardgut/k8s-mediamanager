@@ -1,0 +1,40 @@
+suite: Cleanuparr takes an *arr key from its Secret
+templates:
+  - templates/cleanuparr/deployment.yaml
+  - templates/cleanuparr/config.secret.yaml
+  - templates/cleanuparr/config-scripts.configmap.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth: {username: admin, existingSecret: my-qbittorrent}
+  cleanuparr:
+    enabled: true
+    config:
+      enabled: true
+      arr:
+        lidarr: {instances: [{name: lidarr, fromChart: true}]}
+      downloadClients: [{name: qBittorrent, fromChart: qbittorrent}]
+  lidarr.auth.existingSecret: my-lidarr
+tests:
+  - it: mounts the Secret next to qBittorrent's
+    template: templates/cleanuparr/deployment.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.initContainers[1].volumeMounts
+          content: {name: lidarr-key, mountPath: /cleanuparr-secrets/my-lidarr, readOnly: true}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: lidarr-key, secret: {secretName: my-lidarr, defaultMode: 288}}
+  - it: names the file instead of the key
+    template: templates/cleanuparr/config.secret.yaml
+    asserts:
+      - matchRegex:
+          path: data["desired-state.json"]
+          decodeBase64: true
+          pattern: '"apiKey":\{"\$file":"/cleanuparr-secrets/my-lidarr/api_key"\}'
+  - it: shares one mount when both sit in one Secret
+    template: templates/cleanuparr/deployment.yaml
+    set:
+      lidarr.auth.existingSecret: my-qbittorrent
+    asserts:
+      - notContains: {path: spec.template.spec.volumes, content: {name: lidarr-key}, any: true}

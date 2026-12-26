@@ -17,13 +17,16 @@
 {{- regexFind "[0-9]+\\.[0-9]+\\.[0-9]+" $line -}}
 {{- end }}
 
-{{/* Secret with Prowlarr's API key: prowlarr.existingSecret, else the one the chart renders from prowlarr.apiKey */}}
+{{/* Secret with Prowlarr's API key: the one Prowlarr itself reads (prowlarr.auth), prowlarr.existingSecret, else the */}}
+{{/* one the chart renders from prowlarr.apiKey                                                                      */}}
 {{- define "k8s-mediamanager.prowlarr.apiKeySecretName" -}}
-{{- .Values.prowlarr.existingSecret | default (printf "%s-prowlarr-api-key" (include "k8s-mediamanager.fullname" .)) -}}
+{{- $own := include "k8s-mediamanager.arr.apiKeyRef" .Values.prowlarr | default "{}" | fromJson -}}
+{{- $own.name | default .Values.prowlarr.existingSecret | default (printf "%s-prowlarr-api-key" (include "k8s-mediamanager.fullname" .)) -}}
 {{- end }}
 
 {{- define "k8s-mediamanager.prowlarr.apiKeySecretKey" -}}
-{{- (.Values.prowlarr.existingSecretKeys | default dict).apiKey | default "api_key" -}}
+{{- $own := include "k8s-mediamanager.arr.apiKeyRef" .Values.prowlarr | default "{}" | fromJson -}}
+{{- $own.key | default (.Values.prowlarr.existingSecretKeys | default dict).apiKey | default "api_key" -}}
 {{- end }}
 
 {{/* Secrets the settings job of .app mounts, as a JSON list of {name, secret, keys, optional}. Accepts: .context, .app */}}

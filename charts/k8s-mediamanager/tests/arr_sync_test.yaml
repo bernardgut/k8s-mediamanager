@@ -1,0 +1,206 @@
+suite: arr-sync
+templates:
+  - templates/arr-sync/configmap.yaml
+  - templates/arr-sync/cronjob.yaml
+  - templates/network-policies/arr-sync.cnp.yaml
+  - templates/prometheusrule.yaml
+release:
+  name: kmm
+  namespace: media
+set:
+  qbittorrent.config.auth.password: test-only
+  global.prometheusRule.enabled: true
+  lidarr.auth.existingSecret: my-lidarr
+  lidarr.persistence.existingClaim: my-lidarr-config
+  lidarr.image.tag: "4.0@sha256:abc"
+  arrSync:
+    enabled: true
+    apps:
+      lidarr: {version: "4.0", login: {username: admin, password: {$file: /arr-secrets/my-lidarr/ui_password}}}
+      plex: {version: "1", token: {$file: /arr-secrets/my-plex/token}}
+tests:
+  - it: renders nothing while it is off
+    templates: [templates/arr-sync/configmap.yaml, templates/arr-sync/cronjob.yaml, templates/network-policies/arr-sync.cnp.yaml]
+    set:
+      arrSync.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: has no staleness alert while it is off
+    template: templates/prometheusrule.yaml
+    set:
+      arrSync.enabled: false
+    asserts:
+      - lengthEqual: {path: "spec.groups[0].rules", count: 1}
+  - it: plans by default, once a day, without a token of the cluster
+    template: templates/arr-sync/cronjob.yaml
+    asserts:
+      - equal: {path: "spec.jobTemplate.spec.template.spec.containers[0].args", value: [plan]}
+      - equal: {path: spec.schedule, value: "30 11 * * *"}
+      - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.jobTemplate.spec.backoffLimit, value: 0}
+      - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: arr-sync}}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 2880}
+  - it: gives more searches more time
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.search.albumsPerRun: 20
+    asserts:
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 6000}
+  - it: runs on Lidarr's node, whose claim it shares
+    template: templates/arr-sync/cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0]
+          value:
+            topologyKey: kubernetes.io/hostname
+            labelSelector:
+              matchLabels: {app.kubernetes.io/name: k8s-mediamanager, app.kubernetes.io/instance: kmm, app: lidarr}
+  - it: runs anywhere with a claim of its own
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.state.existingClaim: arr-sync-state
+    asserts:
+      - notExists: {path: spec.jobTemplate.spec.template.spec.affinity}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: state, persistentVolumeClaim: {claimName: arr-sync-state}}
+  - it: keeps the name within the limit of a CronJob
+    template: templates/arr-sync/cronjob.yaml
+    release:
+      name: a-release-name-of-forty-characters-in-use
+    asserts:
+      - equal: {path: metadata.name, value: a-release-name-of-forty-characters-in-use-k-arr-sync}
+  - it: mounts each Secret the settings name, and one folder of Lidarr's claim
+    template: templates/arr-sync/cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: state, mountPath: /state, subPath: arr-sync}
+            - {name: secret-0, mountPath: /arr-secrets/my-lidarr, readOnly: true}
+            - {name: secret-1, mountPath: /arr-secrets/my-plex, readOnly: true}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: state, persistentVolumeClaim: {claimName: my-lidarr-config}}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: secret-1, secret: {secretName: my-plex, defaultMode: 288}}
+  - it: adds the address and the key file the chart knows
+    template: templates/arr-sync/configmap.yaml
+    asserts:
+      - matchRegex: {path: 'data["desired.json"]', pattern: '"url": "http://kmm-k8s-mediamanager-lidarr:8686/lidarr"'}
+      - matchRegex: {path: 'data["desired.json"]', pattern: '"url": "http://kmm-k8s-mediamanager-plex:32400"'}
+      - matchRegex: {path: 'data["desired.json"]', pattern: '"\$file": "/arr-secrets/my-lidarr/api_key"'}
+  - it: reaches only the apps it keeps, and nothing reaches it
+    template: templates/network-policies/arr-sync.cnp.yaml
+    asserts:
+      - equal:
+          path: spec.egress
+          value:
+            - toEndpoints: [{matchLabels: {app: lidarr}}]
+              toPorts: [{ports: [{port: "8686", protocol: TCP}]}]
+            - toEndpoints: [{matchLabels: {app: plex}}]
+              toPorts: [{ports: [{port: "32400", protocol: TCP}]}]
+      - equal:
+          path: spec.egressDeny
+          value: [{toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [lidarr, plex]}]}]}]
+      - equal: {path: spec.ingressDeny, value: [{fromEndpoints: [{}]}, {fromEntities: [ingress]}]}
+  - it: reaches Prowlarr, but not the open proxy there
+    template: templates/network-policies/arr-sync.cnp.yaml
+    set: &with-prowlarr
+      arrSync.apps.prowlarr: {version: "2", apiKey: {$file: /arr-secrets/my-prowlarr/api_key}}
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: prowlarr}}]
+            toPorts: [{ports: [{port: "9696", protocol: TCP}]}]
+      - equal:
+          path: spec.egressDeny
+          value:
+            - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [lidarr, plex, prowlarr]}]}]
+            - toEndpoints: [{matchLabels: {app: prowlarr}}]
+              toPorts: [{ports: [{port: "8191", protocol: TCP}]}]
+  - it: denies no port of Prowlarr without the sidecar
+    template: templates/network-policies/arr-sync.cnp.yaml
+    set:
+      <<: *with-prowlarr
+      prowlarr.flaresolverr.enabled: false
+    asserts:
+      - lengthEqual: {path: spec.egressDeny, count: 1}
+  - it: takes another key name of the Secret
+    template: templates/arr-sync/configmap.yaml
+    set:
+      lidarr.auth.existingSecretKeys.apiKey: own-key
+    asserts:
+      - matchRegex: {path: 'data["desired.json"]', pattern: '"\$file": "/arr-secrets/my-lidarr/own-key"'}
+  - it: warns once a day when no run succeeds
+    template: templates/prometheusrule.yaml
+    asserts:
+      - equal: {path: "spec.groups[0].rules[1].alert", value: KmmArrSyncStale}
+      - equal: {path: "spec.groups[0].rules[1].labels", value: {severity: warning, cadence: daily}}
+      - matchRegex:
+          path: spec.groups[0].rules[1].expr
+          pattern: 'absent\(kube_cronjob_created\{namespace="media", cronjob="kmm-k8s-mediamanager-arr-sync"\}\)'
+      - matchRegex: {path: "spec.groups[0].rules[0].expr", pattern: RecyclingBinCheck}
+  # Guards. A values error fails the first template Helm renders, the CronJob.
+  - it: refuses an unknown mode
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.mode: aply
+    asserts:
+      - failedTemplate: {errorMessage: "arrSync.mode must be plan or apply, got aply"}
+  - it: refuses an app that is off
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      plex.enabled: false
+    asserts:
+      - failedTemplate: {errorMessage: "arrSync.apps.plex: plex.enabled is false"}
+  - it: refuses an image the settings were not tested with
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      lidarr.image.tag: "4.1@sha256:abc"
+    asserts:
+      - failedTemplate: {errorPattern: "arrSync.apps.lidarr.version is 4.0, but lidarr.image.tag is 4.1"}
+  - it: refuses a password in plain text
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.apps.lidarr.login.password: plain
+    asserts:
+      - failedTemplate: {errorPattern: "arrSync.apps: password holds plain text; name a Secret file instead"}
+  - it: refuses a client key in plain text
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.apps.lidarr.downloadclient: {x: {fields: {apiKey: plain}}}
+    asserts:
+      - failedTemplate: {errorPattern: "arrSync.apps: apiKey holds plain text"}
+  - it: refuses an app without a key
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      lidarr.auth.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "arrSync.apps.lidarr.apiKey: set lidarr.auth.existingSecret, or name a file"
+---
+suite: arr-sync without Lidarr
+templates:
+  - templates/arr-sync/configmap.yaml
+  - templates/arr-sync/cronjob.yaml
+set:
+  arrSync.enabled: true
+tests:
+  - it: refuses to run for nothing
+    template: templates/arr-sync/cronjob.yaml
+    asserts:
+      - failedTemplate: {errorMessage: arrSync.enabled needs at least one app in arrSync.apps}
+  - it: needs no claim without Lidarr
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      lidarr.enabled: false
+      arrSync.apps:
+        plex: {version: "1", token: {$file: /arr-secrets/my-plex/token}}
+    asserts:
+      - notContains: {path: spec.jobTemplate.spec.template.spec.volumes, content: {name: state}, any: true}
+      - notExists: {path: spec.jobTemplate.spec.template.spec.affinity}

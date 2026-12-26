@@ -1,0 +1,100 @@
+{
+  "schema": 1,
+  "accept": [],
+  "search": {"enabled": false, "albumsPerRun": 7},
+  "lidarr": {
+    "url": "http://127.0.0.1:18686/lidarr",
+    "version": "4.0.0.5292",
+    "apiKey": {"$file": "/arr-secrets/my-lidarr/api_key"},
+    "login": {"username": "admin", "password": {"$file": "/arr-secrets/my-lidarr/ui_password"}},
+    "config": {
+      "mediamanagement": {
+        "copyUsingHardlinks": false, "recycleBin": "/recycle", "recycleBinCleanupDays": 30, "deleteEmptyFolders": true,
+        "minimumFreeSpaceWhenImporting": 1000, "downloadPropersAndRepacks": "doNotPrefer", "allowFingerprinting": "never",
+        "watchLibraryForChanges": false, "rescanAfterRefresh": "always", "importExtraFiles": false
+      },
+      "metadataprovider": {"writeAudioTags": "newFiles", "scrubAudioTags": false, "embedCoverArt": true, "metadataSource": ""},
+      "naming": {
+        "renameTracks": true, "artistFolderFormat": "{Artist Name}",
+        "standardTrackFormat": "{Album Title} ({Release Year}){ (Album Disambiguation)}/{track:00} - {Track Title}",
+        "multiDiscTrackFormat": "{Album Title} ({Release Year}){ (Album Disambiguation)}/{medium:0}{track:00} - {Track Title}"
+      },
+      "indexer": {"rssSyncInterval": 0},
+      "downloadclient": {"enableCompletedDownloadHandling": true, "autoRedownloadFailed": true}
+    },
+    "qualitydefinition": {
+      "FLAC": {"minSize": 200, "preferredSize": 895, "maxSize": 3500},
+      "ALAC": {"minSize": 200, "preferredSize": 895, "maxSize": 3500},
+      "FLAC 24bit": {"minSize": 600, "preferredSize": 1700, "maxSize": 3500},
+      "ALAC 24bit": {"minSize": 600, "preferredSize": 1700, "maxSize": 3500}
+    },
+    "customformat": {
+      "Vinyl": {"specifications": [
+        {"name": "Vinyl", "implementation": "ReleaseTitleSpecification", "negate": false, "required": false,
+         "fields": {"value": "\\b(vinyl|lp[ ._-]?rip|pbthal)\\b"}}
+      ]}
+    },
+    "qualityprofile": {
+      "Lossless": {
+        "allowed": [{"Lossless": ["ALAC", "FLAC", "ALAC 24bit", "FLAC 24bit"]}], "cutoff": "Lossless",
+        "upgradeAllowed": true, "minFormatScore": -100, "cutoffFormatScore": 0, "formatItems": {"Vinyl": -100}
+      },
+      "MP3 allowed (exception)": {
+        "allowed": [{"Any": ["MP3-320", "MP3-VBR-V0", "AAC-320", "ALAC", "FLAC", "ALAC 24bit", "FLAC 24bit"]}],
+        "cutoff": "Any", "upgradeAllowed": false, "minFormatScore": -100, "cutoffFormatScore": 0,
+        "formatItems": {"Vinyl": -100}
+      }
+    },
+    "metadataprofile": {
+      "Standard": {"primaryAlbumTypes": ["Album"], "secondaryAlbumTypes": ["Studio"], "releaseStatuses": ["Official"]}
+    },
+    "releaseprofile": [
+      {"ignored": ["/\\b(discography|discografia|anthology)\\b/i", "/\\b(image|cue)\\b/i"]},
+      {"ignored": ["/\\b(karaoke|tribute|instrumental)\\b/i"]}
+    ],
+    "downloadclient": {
+      "qBittorrent": {
+        "implementation": "QBittorrent", "enable": true, "removeCompletedDownloads": true, "removeFailedDownloads": true,
+        "fields": {"host": "qbittorrent", "port": 8080, "apiKey": {"$file": "/arr-secrets/my-qbittorrent/api_key"},
+                   "musicCategory": "lidarr", "contentLayout": 2}
+      }
+    },
+    "importlist": {},
+    "notification": {
+      "Plex": {
+        "implementation": "PlexServer", "onReleaseImport": true, "onUpgrade": true, "onRename": true, "onTrackRetag": true,
+        "onArtistDelete": true, "onAlbumDelete": true,
+        "fields": {"host": "10.213.77.10", "port": 32400, "authToken": {"$file": "/arr-secrets/my-plex/token"}, "updateLibrary": true}
+      }
+    },
+    "rootfolder": {
+      "/music": {
+        "name": "music", "defaultQualityProfile": "Lossless", "defaultMetadataProfile": "Standard",
+        "defaultMonitorOption": "none", "defaultNewItemMonitorOption": "none"
+      }
+    },
+    "absent": {"qualityprofile": ["Any", "Standard"]}
+  },
+  "prowlarr": {
+    "url": "http://127.0.0.1:19696/prowlarr",
+    "version": "2.7.0.5723",
+    "apiKey": {"$file": "/arr-secrets/my-prowlarr/api_key"},
+    "applications": {
+      "Lidarr": {
+        "implementation": "Lidarr", "syncLevel": "fullSync", "tags": ["music"],
+        "fields": {"prowlarrUrl": "http://prowlarr:9696/prowlarr", "baseUrl": "http://lidarr:8686/lidarr",
+                   "apiKey": {"$file": "/arr-secrets/my-lidarr/api_key"}, "syncCategories": [3000, 3010, 3040],
+                   "syncRejectBlocklistedTorrentHashesWhileGrabbing": true}
+      }
+    }
+  },
+  "plex": {
+    "url": "http://127.0.0.1:13240",
+    "version": "1.43.6.11212",
+    "token": {"$file": "/arr-secrets/my-plex/token"},
+    "section": {
+      "title": "Music", "type": "artist", "agent": "tv.plex.agents.music", "scanner": "Plex Music", "language": "en-US",
+      "locations": ["/music", "/music-local"], "prefs": {"respectTags": "1"}
+    }
+  }
+}

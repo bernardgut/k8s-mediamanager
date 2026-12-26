@@ -1,0 +1,30 @@
+suite: qBittorrent peer Service
+templates:
+  - templates/qbittorrent/service-peer.yaml
+  - templates/network-policies/qbittorrent.cnp.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth.password: test-only
+tests:
+  - it: exposes the peer port by default
+    template: templates/qbittorrent/service-peer.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+      - equal: {path: spec.type, value: LoadBalancer}
+  - it: lets the world reach the peer port by default
+    template: templates/network-policies/qbittorrent.cnp.yaml
+    asserts:
+      - contains: {path: spec.ingress, content: {fromEntities: [world]}, any: true}
+  - it: can go without incoming peers
+    template: templates/qbittorrent/service-peer.yaml
+    set:
+      qbittorrent.service.peer.enabled: false
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: closes the peer port with it
+    template: templates/network-policies/qbittorrent.cnp.yaml
+    set:
+      qbittorrent.service.peer.enabled: false
+    asserts:
+      - notContains: {path: spec.ingress, content: {fromEntities: [world]}, any: true}

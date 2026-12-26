@@ -1,0 +1,34 @@
+suite: values of an older chart
+templates:
+  - templates/network-policies/lidarr.cnp.yaml
+  - templates/network-policies/qbittorrent.cnp.yaml
+  - templates/qbittorrent/service-peer.yaml
+  - templates/arr-sync/cronjob.yaml
+  - templates/arr-sync/configmap.yaml
+  - templates/network-policies/arr-sync.cnp.yaml
+  - templates/prometheusrule.yaml
+# What `helm upgrade --reuse-values` passes on: values without the keys that are new in this version.
+set:
+  qbittorrent.config.auth.password: test-only
+  global.prometheusRule.enabled: true
+  arrSync: null
+  lidarr.networkPolicy: null
+  lidarr.auth: null
+  qbittorrent.service.peer.enabled: null
+tests:
+  - it: keeps the peer Service and its port
+    template: templates/qbittorrent/service-peer.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: renders the policies
+    template: templates/network-policies/lidarr.cnp.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: leaves arr-sync off
+    template: templates/arr-sync/cronjob.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: renders the alerts without the one of arr-sync
+    template: templates/prometheusrule.yaml
+    asserts:
+      - lengthEqual: {path: "spec.groups[0].rules", count: 1}

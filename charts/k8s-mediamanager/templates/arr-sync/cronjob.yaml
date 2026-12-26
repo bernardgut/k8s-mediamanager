@@ -1,0 +1,94 @@
+{{- if (.Values.arrSync).enabled }}
+{{- $v := .Values.arrSync }}
+{{- $lidarr := hasKey $v.apps "lidarr" }}
+{{- $secrets := include "k8s-mediamanager.arrSync.secrets" . | fromJsonArray }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8s-mediamanager.arrSync.name" . }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "arr-sync") | nindent 4 }}
+spec:
+  schedule: {{ $v.schedule | quote }}
+  timeZone: {{ $v.timeZone | quote }}
+  suspend: {{ $v.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      # Each search may take four minutes.
+      activeDeadlineSeconds: {{ add 1200 (mul 240 (int $v.search.albumsPerRun)) }}
+      # A failed Job keeps its alert until shortly before the next run.
+      ttlSecondsAfterFinished: 72000
+      template:
+        metadata:
+          # Without the release's labels: tools that wait for its pods would wait for a failed run too.
+          labels:
+            app: arr-sync
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          {{- if .Values.serviceAccount.create }}
+          serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+          {{- end }}
+          securityContext:
+            {{- include "k8s-mediamanager.podSecurityContext" . | nindent 12 }}
+          {{- if and $lidarr (not $v.state.existingClaim) }}
+          # Lidarr's claim is usually ReadWriteOnce, which only pods on its node can share.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "lidarr") | nindent 22 }}
+          {{- end }}
+          containers:
+            - name: arr-sync
+              image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
+              imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+              command: ["python3", "-I", "-B", "/config/arr_sync.py"]
+              args: [{{ $v.mode | quote }}]
+              securityContext:
+                {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                {{- if $lidarr }}
+                {{- /* One folder of the claim, so the job never sees the app's database. */}}
+                - name: state
+                  mountPath: /state
+                  subPath: {{ $v.state.subPath }}
+                {{- end }}
+                {{- range $i, $secret := $secrets }}
+                - name: secret-{{ $i }}
+                  mountPath: /arr-secrets/{{ $secret }}
+                  readOnly: true
+                {{- end }}
+              resources:
+                {{- toYaml $v.resources | nindent 16 }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "k8s-mediamanager.fullname" . }}-arr-sync
+            {{- if $lidarr }}
+            - name: state
+              persistentVolumeClaim:
+                claimName: {{ $v.state.existingClaim | default (include "k8s-mediamanager.persistenceClaimName" (dict "context" . "component" "lidarr" "persistence" .Values.lidarr.persistence)) }}
+            {{- end }}
+            {{- /* 288 = 0440: readable through fsGroup only. */}}
+            {{- range $i, $secret := $secrets }}
+            - name: secret-{{ $i }}
+              secret:
+                secretName: {{ $secret }}
+                defaultMode: 288
+            {{- end }}
+          {{- with $v.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

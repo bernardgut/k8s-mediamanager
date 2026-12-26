@@ -502,6 +502,7 @@ spec:
 {{/* Accepts: .context, .component, .values (service values block)             */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{- define "k8s-mediamanager.arr.configmap" -}}
+{{- if not (include "k8s-mediamanager.arr.apiKeyRef" .values) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -524,6 +525,46 @@ data:
       cp -n /init-{{ .component }}/config.xml /{{ .component }}-config/config.xml
       echo "### No configuration found, initialized with default settings ###"
     fi
+{{- end }}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* The Secret key of an *arr app's API key as JSON {name, key}, or nothing while  */}}
+{{/* the key sits in <component>.apiKey. Accepts the app's values.                 */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.arr.apiKeyRef" -}}
+{{- $auth := .auth | default dict -}}
+{{- with $auth.existingSecret -}}
+{{- toJson (dict "name" . "key" (($auth.existingSecretKeys | default dict).apiKey | default "api_key")) -}}
+{{- end -}}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* Settings an *arr app takes from its environment, so that no file holds its key */}}
+{{/* and its login wall stands from the first start.                               */}}
+{{/* Accepts: .component, .values                                                 */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.arr.authEnv" -}}
+{{- $prefix := upper .component -}}
+- name: {{ $prefix }}__AUTH__APIKEY
+  valueFrom:
+    secretKeyRef:
+      {{- include "k8s-mediamanager.arr.apiKeyRef" .values | fromJson | toYaml | nindent 6 }}
+{{- /* WARNING: the app reads any other spelling of these two values as "no login". */}}
+- name: {{ $prefix }}__AUTH__METHOD
+  value: Forms
+- name: {{ $prefix }}__AUTH__REQUIRED
+  value: Enabled
+- name: {{ $prefix }}__SERVER__URLBASE
+  value: {{ .values.ingress.path | quote }}
+- name: {{ $prefix }}__SERVER__PORT
+  value: {{ .values.service.port | quote }}
+- name: {{ $prefix }}__APP__INSTANCENAME
+  value: {{ .values.instanceName | quote }}
+- name: {{ $prefix }}__LOG__LEVEL
+  value: {{ .values.logLevel | default "info" | quote }}
+- name: {{ $prefix }}__LOG__ANALYTICSENABLED
+  value: "false"
 {{- end }}
 
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
@@ -607,7 +648,13 @@ capabilities:
     - name: URL
       value: "http://localhost:{{ .values.service.port }}{{ .values.ingress.path }}"
     - name: APIKEY
+      {{- with include "k8s-mediamanager.arr.apiKeyRef" .values }}
+      valueFrom:
+        secretKeyRef:
+          {{- fromJson . | toYaml | nindent 10 }}
+      {{- else }}
       value: {{ .values.apiKey }}
+      {{- end }}
     {{- with .extraEnv }}
     {{- toYaml . | nindent 4 }}
     {{- end }}
@@ -647,6 +694,7 @@ metadata:
   name: {{ include "k8s-mediamanager.fullname" .context }}-{{ .component }}
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" .context "component" .component) | nindent 4 }}
+    app: {{ .component }}
 spec:
   {{- if .ipFamilyPolicy }}
   ipFamilyPolicy: {{ .ipFamilyPolicy }}
@@ -739,7 +787,7 @@ metadata:
 spec:
   selector:
     matchLabels:
-      {{- include "k8s-mediamanager.selectorLabels" (dict "context" .context "component" .component) | nindent 6 }}
+      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" .context "component" .component) | nindent 6 }}
   endpoints:
     - port: metrics
       scheme: http
@@ -757,6 +805,7 @@ spec:
 {{/* Optional: .extraContainers, .extraVolumes, .extraInitContainers           */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{- define "k8s-mediamanager.arr.deployment" -}}
+{{- $keyRef := include "k8s-mediamanager.arr.apiKeyRef" .values }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -770,8 +819,15 @@ spec:
   selector:
     matchLabels:
       {{- include "k8s-mediamanager.selectorLabels" (dict "context" .context "component" .component) | nindent 6 }}
+      {{- if .values.appSelector }}
+      app: {{ .component }}
+      {{- end }}
   template:
     metadata:
+      {{- if $keyRef }}
+      annotations:
+        credentials/revision: {{ .context.Values.global.credentialsRevision | quote }}
+      {{- end }}
       labels:
         {{- include "k8s-mediamanager.selectorLabels" (dict "context" .context "component" .component) | nindent 8 }}
         app: {{ .component }}
@@ -785,11 +841,15 @@ spec:
       {{- end }}
       securityContext:
         {{- include "k8s-mediamanager.podSecurityContext" .context | nindent 8 }}
+      {{- if or (not $keyRef) .extraInitContainers }}
       initContainers:
+        {{- if not $keyRef }}
         {{- include "k8s-mediamanager.arr.initContainer" (dict "context" .context "component" .component) | nindent 8 }}
+        {{- end }}
         {{- with .extraInitContainers }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
+      {{- end }}
       containers:
         - name: {{ .component }}
           securityContext:
@@ -798,6 +858,9 @@ spec:
             {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 12 }}
           env:
             {{- include "k8s-mediamanager.commonEnv" .context | nindent 12 }}
+            {{- if $keyRef }}
+            {{- include "k8s-mediamanager.arr.authEnv" (dict "component" .component "values" .values) | nindent 12 }}
+            {{- end }}
             {{- with .values.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -888,10 +951,12 @@ spec:
         - name: config
           persistentVolumeClaim:
             claimName: {{ include "k8s-mediamanager.persistenceClaimName" (dict "context" .context "component" .component "persistence" .values.persistence) }}
+        {{- if not $keyRef }}
         - name: init-files
           configMap:
             defaultMode: 493
             name: {{ include "k8s-mediamanager.fullname" .context }}-init-{{ .component }}
+        {{- end }}
         - name: tmp
           emptyDir: {}
         {{- with .extraVolumes }}
@@ -927,6 +992,26 @@ webui_password
 {{- if .Values.qbittorrent.config.auth.existingSecret -}}
 {{- (.Values.qbittorrent.config.auth.existingSecretKeys | default dict).apiKey | default "api_key" -}}
 {{- end -}}
+{{- end }}
+
+{{- /* The Secrets with *arr keys that the desired state refers to, as JSON {Secret name: volume name}. */ -}}
+{{- define "k8s-mediamanager.cleanuparr.arrSecrets" -}}
+{{- $out := dict -}}
+{{- if include "k8s-mediamanager.cleanuparr.configEnabled" . -}}
+{{- $values := .Values -}}
+{{- $mounted := ternary (include "k8s-mediamanager.qbittorrent.authSecretName" .) "" (not (empty (include "k8s-mediamanager.cleanuparr.usesQbittorrent" .))) -}}
+{{- range $type, $spec := ((.Values.cleanuparr.config | default dict).arr | default dict) -}}
+{{- range $spec.instances -}}
+{{- if .fromChart -}}
+{{- with include "k8s-mediamanager.arr.apiKeyRef" (index $values $type | default dict) -}}
+{{- $name := (fromJson .).name -}}
+{{- if not (or (eq $name $mounted) (hasKey $out $name)) }}{{ $_ := set $out $name (printf "%s-key" $type) }}{{ end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- toJson $out -}}
 {{- end }}
 
 {{/* "true" when a Cleanuparr download client takes its credentials from this chart's qBittorrent */}}
@@ -1014,13 +1099,18 @@ webui_password
 {{- if not $app.enabled -}}
 {{- fail (printf "%s.fromChart: %s.enabled is false" $at $type) -}}
 {{- end -}}
-{{- if or (not $app.apiKey) (hasPrefix "CHANGEME" (toString $app.apiKey)) -}}
-{{- fail (printf "%s.fromChart: set %s.apiKey first" $at $type) -}}
-{{- end -}}
 {{- if not (kindIs "invalid" $inst.apiKey) -}}
 {{- fail (printf "%s.apiKey: fromChart takes it from %s.apiKey; remove one of them" $at $type) -}}
 {{- end -}}
+{{- with include "k8s-mediamanager.arr.apiKeyRef" $app -}}
+{{- $ref := fromJson . -}}
+{{- $_ := set $inst "apiKey" (dict "$file" (printf "/cleanuparr-secrets/%s/%s" $ref.name $ref.key)) -}}
+{{- else -}}
+{{- if or (not $app.apiKey) (hasPrefix "CHANGEME" (toString $app.apiKey)) -}}
+{{- fail (printf "%s.fromChart: set %s.apiKey first" $at $type) -}}
+{{- end -}}
 {{- $_ := set $inst "apiKey" (toString $app.apiKey) -}}
+{{- end -}}
 {{- if kindIs "invalid" $inst.url -}}
 {{- $_ := set $inst "url" (printf "http://%s-%s:%v%s" $fullname $type $app.service.port (trimSuffix "/" $app.ingress.path)) -}}
 {{- end -}}
@@ -1065,4 +1155,67 @@ webui_password
 {{- fail "cleanuparr.config.auth.passwordHash is set without auth.username" -}}
 {{- end -}}
 {{- toJson $c -}}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* arr-sync: the desired state as JSON. The chart adds what it knows itself: the  */}}
+{{/* URL of an app and, with <app>.auth.existingSecret, the file of its key.        */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.arrSync.desiredState" -}}
+{{- $sync := .Values.arrSync -}}
+{{- if not (has (toString $sync.mode) (list "plan" "apply")) -}}
+{{- fail (printf "arrSync.mode must be plan or apply, got %v" $sync.mode) -}}
+{{- end -}}
+{{- if not $sync.apps -}}
+{{- fail "arrSync.enabled needs at least one app in arrSync.apps" -}}
+{{- end -}}
+{{- $out := dict "schema" 1 "search" $sync.search "accept" ($sync.accept | default list) -}}
+{{- range $name, $spec := $sync.apps -}}
+{{- if not (has $name (list "lidarr" "prowlarr" "plex")) -}}
+{{- fail (printf "arrSync.apps.%s: only lidarr, prowlarr and plex are supported" $name) -}}
+{{- end -}}
+{{- $app := index $.Values $name -}}
+{{- if not $app.enabled -}}
+{{- fail (printf "arrSync.apps.%s: %s.enabled is false" $name $name) -}}
+{{- end -}}
+{{- /* A version in the image tag must be the one the settings were tested with; a rolling tag cannot be compared. */ -}}
+{{- $tag := regexFind "^v?[0-9]+(\\.[0-9]+)+" (toString ($app.image).tag) | trimPrefix "v" -}}
+{{- if and $tag (ne $tag (toString $spec.version)) -}}
+{{- fail (printf "arrSync.apps.%s.version is %v, but %s.image.tag is %s: run the contract test and raise both (README, Upgrading Lidarr, Prowlarr or Plex)" $name $spec.version $name $tag) -}}
+{{- end -}}
+{{- $state := deepCopy $spec -}}
+{{- if not $state.url -}}
+{{- $path := ternary "" (trimSuffix "/" (toString ($app.ingress).path)) (eq $name "plex") -}}
+{{- $_ := set $state "url" (printf "http://%s-%s:%v%s" (include "k8s-mediamanager.fullname" $) $name $app.service.port $path) -}}
+{{- end -}}
+{{- if and (ne $name "plex") (not $state.apiKey) -}}
+{{- $ref := include "k8s-mediamanager.arr.apiKeyRef" $app -}}
+{{- if not $ref -}}
+{{- fail (printf "arrSync.apps.%s.apiKey: set %s.auth.existingSecret, or name a file with {$file: /arr-secrets/<Secret>/<key>}" $name $name) -}}
+{{- end -}}
+{{- $ref = fromJson $ref -}}
+{{- $_ := set $state "apiKey" (dict "$file" (printf "/arr-secrets/%s/%s" $ref.name $ref.key)) -}}
+{{- end -}}
+{{- $_ := set $out $name $state -}}
+{{- end -}}
+{{- $json := toJson $out -}}
+{{- /* The desired state lies in a ConfigMap; the script refuses the same, but only when the job runs. */ -}}
+{{- with regexFind "\"[^\"]*(?i:password|token|secret|apikey)\":\"[^\"]" $json -}}
+{{- fail (printf "arrSync.apps: %s holds plain text; name a Secret file instead: {$file: /arr-secrets/<Secret>/<key>}" (regexFind "[^\"]+" .)) -}}
+{{- end -}}
+{{- $json -}}
+{{- end }}
+
+{{/* Name of the CronJob: Kubernetes allows 52 characters, because its Jobs add 11 */}}
+{{- define "k8s-mediamanager.arrSync.name" -}}
+{{- printf "%s-arr-sync" (include "k8s-mediamanager.fullname" . | trunc 43 | trimSuffix "-") -}}
+{{- end }}
+
+{{/* The Secrets the desired state refers to, as a JSON list */}}
+{{- define "k8s-mediamanager.arrSync.secrets" -}}
+{{- $out := list -}}
+{{- range regexFindAll "\"/arr-secrets/[^/\"]+/" (include "k8s-mediamanager.arrSync.desiredState" .) -1 -}}
+{{- $out = append $out (. | trimPrefix "\"/arr-secrets/" | trimSuffix "/") -}}
+{{- end -}}
+{{- $out | uniq | sortAlpha | toJson -}}
 {{- end }}

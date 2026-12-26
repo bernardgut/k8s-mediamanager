@@ -19,16 +19,17 @@ global:
     repository: docker.io/alpine
     tag: "3.24"
     pullPolicy: IfNotPresent
-  # Image with python3: init steps that derive files from mounted Secrets (qBittorrent WebUI hash), and the settings
-  # jobs of Bindery and BookOrbit.
+  # Image with python3: init steps that derive files from mounted Secrets (qBittorrent WebUI hash), and the jobs of
+  # Bindery, BookOrbit and arr-sync.
   pythonImage:
     repository: docker.io/library/python
     tag: "3.14-alpine@sha256:fc403c2c50f4565c87acd31ec1c134cd3bbd7819a35f3018307515d7ed1f6c86"
     pullPolicy: IfNotPresent
   # Bump after changing a credential in its Secret: pods that read Secrets at start only roll on this.
   credentialsRevision: "0"
-  # PrometheusRules with the *arr health alerts, which need exportarr metrics, and those of the book apps, which need
-  # Bindery's metrics and kube-state-metrics; both need the prometheus-operator CRDs.
+  # PrometheusRules with the *arr health alerts, which need exportarr metrics, those of the book apps, which need
+  # Bindery's metrics and kube-state-metrics, and the one of arr-sync, which needs kube-state-metrics; all need the
+  # prometheus-operator CRDs.
   prometheusRule:
     enabled: false
     labels: {}
@@ -228,8 +229,8 @@ tautulli:
 prowlarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
-  # Secret with the same API key, for the settings job that hands it to Bindery; empty: the chart renders one from
-  # apiKey.
+  # Secret with the same API key, for the settings job that hands it to Bindery; empty: the one of
+  # auth.existingSecret, or one that the chart renders from apiKey.
   existingSecret: ""
   existingSecretKeys:
     apiKey: api_key
@@ -465,11 +466,19 @@ lidarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
   instanceName: Lidarr
+  # Secret with the API key (32 hex characters), used instead of apiKey. Key, login page, port and URL base then come from
+  # the environment, no ConfigMap holds the key, and nobody can log in until arrSync or the API creates the user.
+  auth:
+    existingSecret: ""
+    existingSecretKeys:
+      apiKey: api_key
+  # Adds the app label to the Deployment's selector. WARNING: only for a new install, the selector is immutable.
+  appSelector: false
 
   image:
-    repository: ghcr.io/crutonjohn/lidarr-plugins
-    tag: rolling
-    pullPolicy: Always
+    repository: ghcr.io/home-operations/lidarr
+    tag: "3.1.6.5078@sha256:24dacfbfa34ab6d99d6f0f2060fd8e97d1a8c5e82ff3d85f0e5a4c46bd9a3b2b"
+    pullPolicy: IfNotPresent
 
   service:
     type: ClusterIP
@@ -502,6 +511,9 @@ lidarr:
       memory: "4Gi"
 
   nodeSelector: {}
+  # Additional hosts Lidarr may reach on 443, for example the image hosts of another metadata server.
+  networkPolicy:
+    egressFQDNs: []
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []
@@ -514,7 +526,8 @@ lidarr:
       subPath: downloads
     - mountPath: /music
       subPath: media/music
-  # Whole dataVolume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off.
+  # Whole dataVolume at this path (e.g. /data); imports within it hardlink instead of copy. Empty: off. Not for a Lidarr
+  # that writes tags: they would damage the seeding torrent (README, "Volumes: copies instead of hardlinks").
   # WARNING: while mediaSubPaths also mounts these folders, an app-side file move deletes the files (README).
   dataMountPath: ""
   # The volume at dataMountPath and of this app's qBittorrent categories: media or a dataVolumes key.
@@ -1021,6 +1034,41 @@ bookorbit:
         memory: "128Mi"
 
 # ──────────────────────────────────────────────────────────────────────────────
+# arr-sync (daily job: keeps the declared settings, checks the music library, saves the wish list; off by default)
+# See README "Music: arr-sync".
+# ──────────────────────────────────────────────────────────────────────────────
+arrSync:
+  enabled: false
+  schedule: "30 11 * * *"
+  timeZone: Etc/UTC
+  suspend: false
+  # plan: report differences and run the checks. apply: also write, save the wish list, search.
+  mode: plan
+  # Searches missing albums, a few per run; needs mode apply.
+  search:
+    enabled: false
+    albumsPerRun: 7
+  # Known deviations that must not fail the run: {artist: ..., reason: ...} for the options of an artist, {folder:
+  # /music/..., reason: ...} for one album.
+  accept: []
+  # Folder of the wish list copies; an empty claim means Lidarr's own.
+  state:
+    existingClaim: ""
+    subPath: arr-sync
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "64Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
+  nodeSelector: {}
+  # Declared settings per app (lidarr, prowlarr, plex) in the names of the app's API. version guards every write: it is
+  # the app version the settings were tested with. Secrets are {$file: /arr-secrets/<Secret>/<key>}; the job mounts every
+  # Secret named that way. Full example: tests/arr_sync/contract/desired.json.
+  apps: {}
+
+# ──────────────────────────────────────────────────────────────────────────────
 # Transmission (torrent client — disabled by default)
 # ──────────────────────────────────────────────────────────────────────────────
 transmission:
@@ -1103,6 +1151,8 @@ qbittorrent:
       port: 8080
       nodePort:
     peer:
+      # Off: peers cannot connect from outside, qBittorrent shows "firewalled", and downloads use outgoing connections.
+      enabled: true
       type: LoadBalancer
       port: 11413
       nodePort:

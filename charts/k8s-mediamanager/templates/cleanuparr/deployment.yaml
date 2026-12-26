@@ -81,6 +81,11 @@ spec:
               mountPath: /cleanuparr-secrets/{{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
               readOnly: true
             {{- end }}
+            {{- range $secret, $volume := include "k8s-mediamanager.cleanuparr.arrSecrets" . | fromJson }}
+            - name: {{ $volume }}
+              mountPath: /cleanuparr-secrets/{{ $secret }}
+              readOnly: true
+            {{- end }}
           {{- with .Values.cleanuparr.config.resources }}
           resources:
             {{- toYaml . | nindent 12 }}
@@ -156,6 +161,12 @@ spec:
         - name: qbittorrent-auth
           secret:
             secretName: {{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+            defaultMode: 288
+        {{- end }}
+        {{- range $secret, $volume := include "k8s-mediamanager.cleanuparr.arrSecrets" . | fromJson }}
+        - name: {{ $volume }}
+          secret:
+            secretName: {{ $secret }}
             defaultMode: 288
         {{- end }}
         {{- end }}

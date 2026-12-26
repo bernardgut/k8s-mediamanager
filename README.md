@@ -77,6 +77,8 @@ Each of the components can be **enabled** or **disabled** if you already have so
 - Kubernetes 1.25+, tested on 1.30.5. The settings jobs of Bindery and BookOrbit need 1.26+: an older version ignores their `podFailurePolicy` and repeats a refused sign-in until the account is locked.
 - A CSI supporting `ReadWriteMany` accessmode for the media library. Tested with [nfs-ganesha-server-and-external-provisioner](https://github.com/kubernetes-sigs/nfs-ganesha-server-and-external-provisioner?tab=readme-ov-file)
 - A CNI supporting LoadBalancer services. We strongly recommend Cilium, Although not recommended, You can also edit your `values.yaml` to use `nodePorts` otherwise.
+- Cilium 1.19 or newer for the network policies: an older version reads `**.` in a host pattern as one label, which cuts Plex off
+  from its message service, and Plex then refuses to scan music.
 - OPTIONAL: A TLS-ACME cluster-issuer. Although optional, we strongly recommend you setup `letsencrypt` on your cluster for production deployments (public endpoints).
 - OPTIONAL: A `kube-prometheus-stack` instance in order to enable monitoring/alerting
 - OPTIONAL: A PostgreSQL 16+ server in the cluster with the `vector` extension, only for BookOrbit
@@ -317,7 +319,8 @@ filesystem support one.
 `<app>.dataMountPath` (sonarr, radarr, lidarr; empty by default) also mounts
 the whole volume at the given path, e.g. `/data`. Root folders and download
 paths under it share one mount, so an import is a hardlink while the torrent
-seeds and a rename otherwise. To move an existing install with the default
+seeds and a rename otherwise. This is not for a Lidarr that writes tags, see
+[Volumes: copies instead of hardlinks](#volumes-copies-instead-of-hardlinks). To move an existing install with the default
 sub-paths, keeping the old mounts until the last step:
 
 1. Set `dataMountPath: /data`. Only the \*arr pods restart.
@@ -518,7 +521,7 @@ SELECT lower('É') = 'é';
 | | `setup_token` | any text. BookOrbit does not start without it, and only an empty instance asks for it |
 | | `admin_password` | 8 characters or more, with a digit, a capital and a small letter |
 | `bookorbit.database.existingSecret` | `password` | the password of the database role |
-| `prowlarr.existingSecret` | `api_key` | the API key Prowlarr uses. Leave the value empty if `prowlarr.apiKey` is set: the chart then renders this Secret itself |
+| `prowlarr.existingSecret` | `api_key` | the API key Prowlarr uses. Leave the value empty if `prowlarr.auth.existingSecret` is set, because that Secret then counts here too, or if `prowlarr.apiKey` is set: the chart then renders this Secret itself |
 | `bindery.config.metadataSecret`, `bookorbit.config.metadataSecret` | `hardcover_token`, `google_books_api_key`; BookOrbit also `comicvine_api_key` | optional, and one Secret can serve both. A source without its key stays off. The Hardcover token needs the permissions `read:catalog` and `read:me:content`; without the second, BookOrbit refuses it |
 
 Other key names go into `existingSecretKeys`, `database.existingSecretKey` and `config.metadataSecretKeys`.
@@ -542,9 +545,10 @@ kubectl create secret generic my-bookorbit-db -n <namespace> \
 Give the database role the password in the last one. To sign in as the admin yourself, pipe the password from its Secret
 into your clipboard, not to the terminal.
 
-Bindery also needs the API key that Prowlarr already uses. If your values do not hold it in `prowlarr.apiKey`, put it
-into a Secret with `kubectl create secret generic my-prowlarr -n <namespace> --from-file=api_key=/dev/stdin` and set
-`prowlarr.existingSecret: my-prowlarr`. With neither, the chart stops and says so.
+Bindery also needs the API key that Prowlarr already uses. If your values set neither `prowlarr.apiKey` nor
+`prowlarr.auth.existingSecret`, put it into a Secret with
+`kubectl create secret generic my-prowlarr -n <namespace> --from-file=api_key=/dev/stdin` and set
+`prowlarr.existingSecret: my-prowlarr`. Without any of the three, the chart stops and says so.
 
 ### Values for one extra volume
 
@@ -749,7 +753,8 @@ Secret, start with `mode: plan`, and copy into the values what the log would cha
 matched by name: rename one in the app first and in the values second, or the job tries to create another.
 
 **Changing a password or key.** Change it in the Secret, raise `global.credentialsRevision` and upgrade: qBittorrent and
-BookOrbit restart (Cleanuparr too, with `cleanuparr.config.enabled`), and new settings jobs run. Bindery never returns
+BookOrbit restart (Cleanuparr too, with `cleanuparr.config.enabled`, and every \*arr app with an `auth` block, so do it
+while no import runs), and new settings jobs run. Bindery never returns
 the qBittorrent password, the Prowlarr key and its metadata keys, so the job cannot compare them. Only the job of a
 change sends them again; the daily run sends one that is not stored yet, and the Prowlarr key when the connection test
 fails. The two admin passwords and BookOrbit's metadata keys need no new revision: only the jobs read them, at every
@@ -761,7 +766,7 @@ run.
 | BookOrbit admin | first change it in BookOrbit (*Change Password*). The job tries once per run, because five wrong passwords lock the account for 15 minutes |
 | database | change the password of the role at the same time |
 | qBittorrent | nothing, unless Bindery gets [banned](#when-a-book-is-stuck) in between |
-| Prowlarr | first change it in Prowlarr, and also in `prowlarr.apiKey` if that is set |
+| Prowlarr | with `prowlarr.auth.existingSecret` nothing, Prowlarr reads the new key from the Secret; otherwise first change it in Prowlarr, and also in `prowlarr.apiKey` if that is set |
 | metadata keys | nothing. Bindery keeps one that you only take out of the Secret, with a `WARNING` in the log: remove it in Bindery too |
 | `jwt_secret`, `setup_token` | nothing |
 
@@ -867,6 +872,145 @@ reading progress. When the files are back, restart BookOrbit: its first scan aft
 later ones skip folders that have not changed and leave their books marked. **Warning:** while a volume is in doubt, do
 not clean the *Missing books* on the *Missing Resources* page: that deletes the books and their reading progress for
 good.
+
+## Music
+
+Lidarr finds, names and tags albums, qBittorrent downloads them, Plex plays them. A daily job, `arr-sync`, writes the
+settings of Lidarr, of Prowlarr's link to it and of the Plex music library from the Helm values, and checks the result.
+
+Upgrading to 2.12.0:
+
+- Lidarr's default image is a pinned stable release instead of a rolling build with plugins. Whoever sets
+  `lidarr.image.repository` or `.tag` must now set both. Never start an older version on a newer database.
+- Lidarr's network policy opens only the metadata server with its covers, the clock check and Plex's token check. Add other
+  hosts, for example GitHub for plugins, with `lidarr.networkPolicy.egressFQDNs`.
+- Each ServiceMonitor scrapes only its own app, and the default policy no longer opens the Kubernetes API to the pods.
+
+### Lidarr: key and login from a Secret
+
+| Value | Default | Meaning |
+|---|---|---|
+| `lidarr.auth.existingSecret` | `""` | Secret with the API key (32 hex characters), used instead of `lidarr.apiKey` |
+| `lidarr.auth.existingSecretKeys.apiKey` | `api_key` | its key |
+| `lidarr.appSelector` | `false` | adds `app: lidarr` to the Deployment's selector; only for a new install, a selector is immutable |
+
+With a Secret, key, login page, port and URL base come from the environment. No ConfigMap holds the key, and nobody can log
+in before a user exists: the page offers no first-run dialog, `arr-sync` or `PUT /api/v1/config/host` creates the user. The
+exporter and Cleanuparr's `fromChart` read the same Secret, and so does Bindery for `prowlarr.auth`. After changing the key,
+raise `global.credentialsRevision`.
+
+The other \*arr apps accept the same `auth` block. It forces the login page there as well, so an app that runs without its
+own login needs a user first (`/api/v3/config/host` in Sonarr and Radarr), and its present key belongs into the Secret.
+
+### Volumes: copies instead of hardlinks
+
+Lidarr writes tags into the files it imports. In a hardlinked file that would destroy the seeding torrent, so give Lidarr
+separate mounts of one volume, which make hardlinks impossible. On XFS or Btrfs a copy is still instant and shares its
+space with the download until the tags are written.
+
+```yaml
+dataVolumes:
+  music: {existingClaim: my-music}
+lidarr:
+  dataVolume: music
+  mediaSubPaths:
+    - {mountPath: /downloads-music, volume: music, subPath: downloads}
+    - {mountPath: /music, volume: music, subPath: media/music}
+    - {mountPath: /recycle, volume: music, subPath: recycle/music}
+plex:
+  libraryVolumes: {music: music}
+```
+
+### arr-sync
+
+`arrSync.enabled: true` adds a CronJob (default 11:30 UTC). Its settings use the field names of the app's API, so the
+app's own page and its `/api/v1/...` answers show what a value means. `tests/arr_sync/contract/desired.json` shows every
+kind of setting; for your own values leave `url` out, use the names of the chart's Services as hosts, and set `version` to
+the version you run. Pin the images of all three apps: with a rolling tag every new version stops the job until `version`
+follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSync.state.existingClaim` place it with
+`arrSync.nodeSelector`.
+
+| Value | Default | Meaning |
+|---|---|---|
+| `arrSync.mode` | `plan` | `plan` prints the differences and runs the checks; `apply` also writes, saves the wish list and searches |
+| `arrSync.suspend` | `false` | stops the schedule |
+| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then the longest unsearched, then lossy albums whose artist is back on the default profile |
+| `arrSync.accept` | `[]` | known deviations; they are printed but do not fail the run. `{artist: ..., reason: ...}` covers the options of an artist, `{folder: /music/..., reason: ...}` the findings of one album |
+| `arrSync.state` | Lidarr's claim, `arr-sync` | folder of the wish list copies; the job mounts nothing else of the claim |
+| `arrSync.apps.<app>.version` | | the version the settings were tested with; an app of any other version is not written to |
+
+- **Declared values only.** A field that the app does not know is refused instead of ignored. Objects that are not
+  declared are named and left alone, except those under `absent`. Release profiles have no name, so their list replaces
+  the app's.
+- **Secrets** are written as `{$file: /arr-secrets/<Secret>/<key>}`; plain text is refused. The job mounts every Secret
+  named that way, sends it on every run, and never prints it.
+- **Lossless and exceptions.** A quality profile is a list of allowed qualities, best last; everything else ranks below.
+  For an album that exists only as MP3, switch its artist to an exception profile, search, and switch back.
+- **By hand:** `kubectl create job --from=cronjob/<release>-k8s-mediamanager-arr-sync arr-sync-manual`. For another
+  mode change the argument: add `--dry-run=client -o json | jq '.spec.template.spec.containers[0].args = ["plan"]' |
+  kubectl create -f -`.
+
+A run fails when it finds something, so the usual alert for failed Jobs reports it; the log names each finding. When only
+Prowlarr or Plex fails, Lidarr's part still runs: settings, wish list and checks. Plex's trash is emptied only in a run
+without findings, because its entries hold the play counts of files that may come back.
+`KmmArrSyncStale` (with `global.prometheusRule.enabled`) fires when no run succeeded for 36 hours; it needs
+kube-state-metrics and a daily schedule.
+
+| Finding | Usual cause and what to do |
+|---|---|
+| `quality profile ...`, `metadata profile ...`, `new albums are monitored automatically` | the artist was added with other options: correct it under Edit, or accept the artist |
+| `switched off, so its n wished albums are never searched` | Monitor "None" in the Add dialog switches the artist off: turn the bookmark of the artist on |
+| `last scan of ... was ...` | Plex refuses scans: look for errors of its message service (`plex.bz`) in its log. Or its periodic scan is off, as in a new installation: set `plex.preferences.ScheduledLibraryUpdatesEnabled` to `"1"` and `ScheduledLibraryUpdateInterval` to `"43200"` |
+| `not in Plex`, `n of m tracks in Plex` | the scan request of an import was lost, so scan the library in Plex; or files are gone from the disk, see `files vanished` |
+| `in Plex but not in Lidarr`, `files in [...]` | a folder Lidarr does not manage, or an album in two folders: rename the files in Lidarr, or remove the folder |
+| `split into ...`, `one Plex album together with ...`, `under ... instead of ...` | Plex grouped differently: check the tags with Preview Retag in Lidarr, then Refresh Metadata in Plex; accept the folder of a case that stays |
+| `the files differ from Lidarr's tags in ...`, `tagged with release ...` | the files were not tagged at import: Preview Retag for the album |
+| `Lidarr has no usable cover file` | Refresh & Scan for the artist, then Preview Retag |
+| `Lidarr knows no track for ...` | a leftover or an edition Lidarr does not know: Manual Import from this folder, or delete it |
+| `wishes vanished: ...` | you removed them, or Lidarr dropped an artist its metadata server did not find: restore the named copy. `(now part of ...)`: MusicBrainz merged two entries, which costs the wish; restoring makes it again |
+| `files vanished: ...` | files are gone from the disk without Lidarr's doing: bring them back, or let Lidarr search the album again |
+| `the metadata server does not answer ...` | wait a few days; see "Another metadata server" |
+| `search stopped: ...`, `search of ...` | no indexer or download client is left: System, Status in Lidarr names it. As a mere note it is one indexer's short failure; the next run goes on |
+| `download ... is in the queue since ...`, `download ... was added by hand ...`, `indexer: ...` | checked on Tuesdays: import or remove the download under Activity; repair the indexer in Prowlarr |
+| `cannot read the wish list copy ...` | a damaged file: delete it |
+
+**Wish list.** Wishes are made in Lidarr's page. Every `apply` writes them to a dated file with MusicBrainz ids and names
+only and keeps 90. To put lost wishes back, run the mode `restore` with the name of a copy as second argument
+(`args = ["restore", "wishes-2027-01-31T113002Z.json"]`). It adds the artists and albums that are missing, switches the
+wishes of that copy on again, and names each change; files, and editions of albums with files, stay as they are. It follows
+entries that MusicBrainz has merged. Those it no longer has are named and skipped, and the run ends as failed. An
+interrupted restore is simply started again; for many artists set `.spec.activeDeadlineSeconds` of the Job to 7200 as well.
+
+### Adding music
+
+- **An artist:** Add New, Monitor "None", Monitor New Albums "None", the profiles of the root folder. Wait until System, Tasks
+  shows nothing running for the artist: Lidarr applies "None" once more after its first scan and would switch new wishes off
+  again. "None" also switches the artist off, so turn its bookmark on, then those of the albums you want. `arr-sync` names
+  artists that have neither wishes nor files.
+- **A live album, compilation or EP** is not in the artist's list with the default metadata profile: once the artist is in the
+  library, Add New, search for `lidarr:<MusicBrainz release group id>`. Added together with a new artist, the wish is lost.
+  Do not save its Edit dialog before it has files: Lidarr then forgets that you added it and deletes it at the next refresh.
+- **Purchases and rips:** Wanted, Manual Import, choose the folder, mode Copy. The original is not touched.
+- **Names without a format** ("Artist - Album (2024)") are never taken automatically: pick them under Interactive Search. The
+  same goes for an album whose own title contains a word that a release profile blocks.
+- **An album in Lidarr's trash** comes back with Manual Import from `/recycle`.
+
+### Upgrading Lidarr, Prowlarr or Plex
+
+1. Raise the image in `tests/arr_sync/contract/lab.sh` and `version` in `desired.json` next to it, and run
+   `python3 -B tests/arr_sync/contract/test_contract.py`. It needs Docker, ffmpeg and about four minutes. It removes its
+   containers and volumes; the generated test tones stay in `/tmp`.
+2. Make a backup in the \*arr app (System, Backup): a database never goes back to an older version.
+3. Raise the image and `arrSync.apps.<app>.version` in one upgrade.
+
+### Another metadata server
+
+Lidarr gets all artist and album data from one server of the Servarr project. When it fails for longer, a server you run
+yourself can take its place: open its image hosts with `lidarr.networkPolicy.egressFQDNs` and set
+`arrSync.apps.lidarr.config.metadataprovider.metadataSource` to its address. An empty value goes back. The server must run
+in the namespace of the release, or answer on port 443 under a host name in `egressFQDNs`. Its cover addresses must end in
+`.jpg` or `.png`: Lidarr embeds any other cover in a form that no player shows. `tests/arr_sync/contract/metadata_server.py`
+rehearses the way there and back in the lab of the contract test.
 
 ## Cleanuparr
 
@@ -1079,6 +1223,9 @@ offline:
   rm /tmp/ds.json )
 ```
 
+`validate` also reads the Secret files that the state names. On a workstation it therefore refuses values with
+`fromChart: qbittorrent`, or with `fromChart` for an app that has an `auth` block: use `mode: plan` for those.
+
 **Troubleshooting.** If a step fails, the pod stays in `Init`. Read the logs
 with `kubectl logs <pod> -c cleanuparr-migrate` or `-c cleanuparr-config`.
 
@@ -1146,9 +1293,10 @@ The sidecar's probes call exportarr's `/healthz`, which answers locally; only Pr
 scrapes of `/metrics` query the \*arr API.
 
 `global.prometheusRule.enabled` adds the `KmmArrHealth` alert (severity warning): an
-\*arr app has reported a download-client, indexer, root-folder, remote-path-mapping or
-import-mechanism error for 30 minutes. It reads exportarr's `*_system_health_issues`,
-so enable `metrics` on every app it should cover. For Bindery and BookOrbit it adds these,
+\*arr app has reported a download-client, indexer, root-folder, recycling-bin, remote-path-mapping
+or import-mechanism error for 30 minutes. It reads exportarr's `*_system_health_issues`,
+so enable `metrics` on every app it should cover. With `arrSync.enabled` it also adds
+`KmmArrSyncStale` (see [arr-sync](#arr-sync)). For Bindery and BookOrbit it adds these,
 all with severity warning:
 
 | Alert | Fires when | Needs |

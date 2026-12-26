@@ -12,8 +12,8 @@ metadata:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "network-policy") | nindent 4 }}
 spec:
   description: >-
-    Namespace baseline: default deny, allow intra-namespace,
-    kube-apiserver egress, and ingress from gateway proxy.
+    Namespace baseline: default deny, allow intra-namespace
+    and ingress from gateway proxy.
   endpointSelector: {}
   ingress:
     - fromEndpoints:
@@ -23,14 +23,6 @@ spec:
   egress:
     - toEndpoints:
         - {}           # same-namespace pods
-    - toEntities:
-        - kube-apiserver
-      toPorts:
-        - ports:
-            - port: "443"
-              protocol: TCP
-            - port: "6443"
-              protocol: TCP
 
 ---
 ### ALLOW DNS (all pods)
@@ -53,3 +45,7 @@ spec:
               protocol: UDP
             - port: "53"
               protocol: TCP
+          # The host names in the other policies work only for lookups that pass through Cilium's DNS proxy.
+          rules:
+            dns:
+              - matchPattern: "*"

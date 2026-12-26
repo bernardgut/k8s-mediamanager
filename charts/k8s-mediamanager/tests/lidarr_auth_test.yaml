@@ -1,0 +1,101 @@
+suite: Lidarr key and login from a Secret
+templates:
+  - templates/lidarr/deployment.yaml
+  - templates/lidarr/configmap.yaml
+  - templates/lidarr/service.yaml
+  - templates/lidarr/servicemonitor.yaml
+  - templates/sonarr/deployment.yaml
+  - templates/sonarr/configmap.yaml
+  - templates/network-policies/lidarr.cnp.yaml
+  - templates/network-policies/default.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth.password: test-only
+tests:
+  - it: keeps the ConfigMap start without a Secret
+    template: templates/lidarr/deployment.yaml
+    asserts:
+      - lengthEqual: {path: spec.template.spec.initContainers, count: 1}
+      - contains:
+          path: spec.template.spec.volumes
+          content: {name: init-files, configMap: {defaultMode: 493, name: kmm-k8s-mediamanager-init-lidarr}}
+      - notExists: {path: spec.template.metadata.annotations}
+      - notExists: {path: spec.selector.matchLabels.app}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIDARR__AUTH__METHOD}
+          any: true
+  - it: takes key and login wall from the environment with a Secret
+    template: templates/lidarr/deployment.yaml
+    set:
+      lidarr.auth.existingSecret: my-lidarr
+    asserts:
+      - notExists: {path: spec.template.spec.initContainers}
+      - notContains: {path: spec.template.spec.volumes, content: {name: init-files}, any: true}
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIDARR__AUTH__APIKEY, valueFrom: {secretKeyRef: {name: my-lidarr, key: api_key}}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__AUTH__METHOD, value: Forms}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__AUTH__REQUIRED, value: Enabled}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__SERVER__URLBASE, value: /lidarr}}
+      - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__SERVER__PORT, value: "8686"}}
+      - contains:
+          path: spec.template.spec.containers[1].env
+          content: {name: APIKEY, valueFrom: {secretKeyRef: {name: my-lidarr, key: api_key}}}
+      - equal: {path: 'spec.template.metadata.annotations["credentials/revision"]', value: "0"}
+  - it: renders no ConfigMap with a Secret
+    template: templates/lidarr/configmap.yaml
+    set:
+      lidarr.auth.existingSecret: my-lidarr
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: gives the other apps the same way out of the ConfigMap
+    template: templates/sonarr/deployment.yaml
+    set:
+      sonarr.auth: {existingSecret: own, existingSecretKeys: {apiKey: key}}
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: SONARR__AUTH__APIKEY, valueFrom: {secretKeyRef: {name: own, key: key}}}
+  - it: selects by app only on request
+    template: templates/lidarr/deployment.yaml
+    set:
+      lidarr.appSelector: true
+    asserts:
+      - equal: {path: spec.selector.matchLabels.app, value: lidarr}
+  - it: lets one monitor scrape one app
+    template: templates/lidarr/servicemonitor.yaml
+    asserts:
+      - equal: {path: spec.selector.matchLabels.app, value: lidarr}
+  - it: labels the Service for its monitor
+    template: templates/lidarr/service.yaml
+    asserts:
+      - equal: {path: metadata.labels.app, value: lidarr}
+  - it: opens only the metadata server, covers and the Plex token check to Lidarr
+    template: templates/network-policies/lidarr.cnp.yaml
+    set:
+      lidarr.networkPolicy.egressFQDNs: [{matchName: coverartarchive.org}]
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toFQDNs:
+              - matchPattern: "*.lidarr.audio"
+              - matchName: lidarr.servarr.com
+              - matchName: plex.tv
+              - matchName: coverartarchive.org
+            toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+  - it: gives no pod a way to the Kubernetes API
+    template: templates/network-policies/default.yaml
+    documentIndex: 0
+    asserts:
+      - lengthEqual: {path: spec.egress, count: 1}
+      - notContains: {path: spec.egress, content: {toEntities: [kube-apiserver]}, any: true}
+  - it: sends every lookup through the DNS proxy, which the host names in the policies need
+    template: templates/network-policies/default.yaml
+    documentIndex: 1
+    asserts:
+      - equal:
+          path: spec.egress[0].toPorts[0].rules.dns
+          value: [{matchPattern: "*"}]

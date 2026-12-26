@@ -34,6 +34,7 @@ spec:
             - port: {{ .Values.qbittorrent.service.webui.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- if ne (toString .Values.qbittorrent.service.peer.enabled) "false" }}
     - fromEntities:
         - world
       toPorts:
@@ -42,6 +43,7 @@ spec:
               protocol: TCP
             - port: {{ .Values.qbittorrent.service.peer.port | quote }}
               protocol: UDP
+    {{- end }}
     {{- if .Values.qbittorrent.metrics.enabled }}
     - fromEntities:
         - cluster

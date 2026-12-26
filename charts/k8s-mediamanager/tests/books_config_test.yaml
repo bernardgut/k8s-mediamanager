@@ -430,6 +430,36 @@ tests:
           value: prowlarr-login
         template: templates/books-config/jobs.yaml
         documentSelector: *bindery-job
+  - it: renders no Secret beside the one that Prowlarr itself uses
+    template: templates/prowlarr/api-key.secret.yaml
+    set:
+      prowlarr.auth.existingSecret: prowlarr-own
+    asserts:
+      - hasDocuments:
+          count: 0
+  - it: prefers the Secret that Prowlarr itself uses to any other key of Prowlarr
+    template: templates/prowlarr/api-key.secret.yaml
+    set:
+      prowlarr.apiKey: CHANGEME-generate-a-random-32char-hex-key
+      prowlarr.auth.existingSecret: prowlarr-own
+      prowlarr.auth.existingSecretKeys.apiKey: own-key
+      prowlarr.existingSecret: prowlarr-login
+    asserts:
+      - hasDocuments:
+          count: 0
+      - equal:
+          path: spec.template.spec.volumes[?(@.name == "secret-prowlarr")].secret
+          value:
+            secretName: prowlarr-own
+            defaultMode: 288
+            items: [{key: own-key, path: own-key}]
+        template: templates/books-config/jobs.yaml
+        documentSelector: *bindery-job
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '/secrets/prowlarr/own-key'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: *bindery-state
   - it: needs nothing of qBittorrent and Prowlarr while they are off
     template: templates/books-config/jobs.yaml
     documentSelector: *bindery-job
@@ -454,7 +484,7 @@ tests:
       prowlarr.apiKey: CHANGEME-generate-a-random-32char-hex-key
     asserts:
       - failedTemplate: &no-prowlarr-key
-          errorPattern: set prowlarr.apiKey or prowlarr.existingSecret first
+          errorPattern: set prowlarr.apiKey, prowlarr.existingSecret or prowlarr.auth.existingSecret first
   - it: refuses an empty key of Prowlarr
     template: templates/prowlarr/api-key.secret.yaml
     set:

@@ -403,6 +403,39 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "radarr shows media/movies on volume movies, which no Plex mount shows"
+  - it: gives Lidarr separate mounts of one music volume, which rule out hardlinks
+    template: templates/lidarr/deployment.yaml
+    set: &music-volume
+      dataVolumes.music.existingClaim: my-music
+      lidarr.dataVolume: music
+      lidarr.mediaSubPaths:
+        - {mountPath: /downloads-music, volume: music, subPath: downloads}
+        - {mountPath: /music, volume: music, subPath: media/music}
+        - {mountPath: /recycle, volume: music, subPath: recycle/music}
+      plex.libraryVolumes.music: music
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-music, mountPath: /downloads-music, subPath: downloads}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-music, mountPath: /music, subPath: media/music}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-music, mountPath: /recycle, subPath: recycle/music}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: media-music, mountPath: /music, subPath: media/music}
+        template: templates/plex/deployment.yaml
+        any: true
+  - it: refuses a music volume that no Plex mount shows
+    template: templates/sonarr/deployment.yaml
+    set:
+      <<: *music-volume
+      plex.libraryVolumes.music: media
+    asserts:
+      - failedTemplate:
+          errorPattern: "lidarr shows media/music on volume music, which no Plex mount shows"
   - it: refuses an unknown Plex library
     template: templates/sonarr/deployment.yaml
     set:
