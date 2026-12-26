@@ -1,0 +1,53 @@
+suite: network policies
+templates:
+  - templates/network-policies/plex.cnp.yaml
+tests:
+  - it: lets Plex reach its account, metadata and streaming hosts
+    asserts:
+      - equal:
+          path: spec.egress[0].toFQDNs
+          value:
+            - matchName: plex.tv
+            - matchPattern: "**.plex.tv"
+            - matchPattern: "*.thetvdb.com"
+            - matchPattern: "*.themoviedb.org"
+            - matchPattern: "*.plex.direct"
+      - equal:
+          path: spec.egress[0].toPorts[0].ports
+          value:
+            - {port: "443", protocol: TCP}
+            - {port: "80", protocol: TCP}
+  - it: lets Plex reach its message service and the artwork hosts on 443 only
+    asserts:
+      - equal:
+          path: spec.egress[1].toFQDNs
+          value:
+            - matchPattern: "**.plex.bz"
+            - matchPattern: "*.tmdb.org"
+            - matchPattern: "*.fanart.tv"
+            - matchName: m.media-amazon.com
+            - matchName: tvthemes.plexapp.com
+            - matchName: lastfm-img.freetls.fastly.net
+            - matchName: i.discogs.com
+      - equal:
+          path: spec.egress[1].toPorts[0].ports
+          value:
+            - {port: "443", protocol: TCP}
+  - it: keeps world egress of Plex on its own port
+    asserts:
+      - lengthEqual:
+          path: spec.egress
+          count: 3
+      - equal:
+          path: spec.egress[2].toEntities
+          value: [world]
+      - equal:
+          path: spec.egress[2].toPorts[0].ports
+          value:
+            - {port: "32400", protocol: TCP}
+  - it: renders no Plex policy without Plex
+    set:
+      plex.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0

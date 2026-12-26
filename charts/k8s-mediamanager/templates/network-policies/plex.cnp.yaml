@@ -20,7 +20,8 @@ spec:
               protocol: TCP
   egress:
     - toFQDNs:
-        - matchPattern: "*.plex.tv"
+        - matchName: "plex.tv"
+        - matchPattern: "**.plex.tv"
         - matchPattern: "*.thetvdb.com"
         - matchPattern: "*.themoviedb.org"
         - matchPattern: "*.plex.direct"
@@ -29,6 +30,21 @@ spec:
             - port: "443"
               protocol: TCP
             - port: "80"
+              protocol: TCP
+    - toFQDNs:
+        # Plex's message service, several labels deep; without it Plex refuses to scan a music library.
+        - matchPattern: "**.plex.bz"
+        # Artwork and theme music, which Plex downloads from the hosts its metadata names. The tmdb.org and fanart.tv
+        # patterns repeat the ones of Radarr and Sonarr: an address under two different selectors connects slowly.
+        - matchPattern: "*.tmdb.org"
+        - matchPattern: "*.fanart.tv"
+        - matchName: "m.media-amazon.com"
+        - matchName: "tvthemes.plexapp.com"
+        - matchName: "lastfm-img.freetls.fastly.net"
+        - matchName: "i.discogs.com"
+      toPorts:
+        - ports:
+            - port: "443"
               protocol: TCP
     - toEntities:
         - world
