@@ -542,7 +542,7 @@ data:
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{/* Settings an *arr app takes from its environment, so that no file holds its key */}}
 {{/* and its login wall stands from the first start.                               */}}
-{{/* Accepts: .component, .values                                                 */}}
+{{/* Accepts: .context, .component, .values                                       */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{- define "k8s-mediamanager.arr.authEnv" -}}
 {{- $prefix := upper .component -}}
@@ -559,6 +559,11 @@ data:
   value: {{ .values.ingress.path | quote }}
 - name: {{ $prefix }}__SERVER__PORT
   value: {{ .values.service.port | quote }}
+{{- /* Without it the app redirects to http:// and logs the gateway's address for failed logins. */}}
+{{- with .context.Values.gateway.restricted.proxyCIDRs }}
+- name: {{ $prefix }}__SERVER__TRUSTEDNETWORKS
+  value: {{ join "," . | quote }}
+{{- end }}
 - name: {{ $prefix }}__APP__INSTANCENAME
   value: {{ .values.instanceName | quote }}
 - name: {{ $prefix }}__LOG__LEVEL
@@ -859,7 +864,7 @@ spec:
           env:
             {{- include "k8s-mediamanager.commonEnv" .context | nindent 12 }}
             {{- if $keyRef }}
-            {{- include "k8s-mediamanager.arr.authEnv" (dict "component" .component "values" .values) | nindent 12 }}
+            {{- include "k8s-mediamanager.arr.authEnv" (dict "context" .context "component" .component "values" .values) | nindent 12 }}
             {{- end }}
             {{- with .values.extraEnv }}
             {{- toYaml . | nindent 12 }}

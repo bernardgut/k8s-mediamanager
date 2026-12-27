@@ -1,3 +1,10 @@
 # Python bytecode from running tests/cleanuparr
 __pycache__/
 *.pyc
+# Private files that must never reach the repository
+.env*
+*.key
+*.pem
+*.local.*
+values-*.yaml
+*.tgz

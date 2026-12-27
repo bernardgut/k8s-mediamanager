@@ -40,10 +40,23 @@ tests:
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__AUTH__REQUIRED, value: Enabled}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__SERVER__URLBASE, value: /lidarr}}
       - contains: {path: "spec.template.spec.containers[0].env", content: {name: LIDARR__SERVER__PORT, value: "8686"}}
+      - notContains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIDARR__SERVER__TRUSTEDNETWORKS}
+          any: true
       - contains:
           path: spec.template.spec.containers[1].env
           content: {name: APIKEY, valueFrom: {secretKeyRef: {name: my-lidarr, key: api_key}}}
       - equal: {path: 'spec.template.metadata.annotations["credentials/revision"]', value: "0"}
+  - it: trusts the headers of the gateway's proxy
+    template: templates/lidarr/deployment.yaml
+    set:
+      lidarr.auth.existingSecret: my-lidarr
+      gateway.restricted.proxyCIDRs: [10.244.0.0/16, "fd00::/64"]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].env
+          content: {name: LIDARR__SERVER__TRUSTEDNETWORKS, value: "10.244.0.0/16,fd00::/64"}
   - it: renders no ConfigMap with a Secret
     template: templates/lidarr/configmap.yaml
     set:
@@ -86,12 +99,66 @@ tests:
               - matchName: plex.tv
               - matchName: coverartarchive.org
             toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+  - it: keeps the other pods of the namespace away from Lidarr, and Lidarr away from them
+    template: templates/network-policies/lidarr.cnp.yaml
+    set:
+      arrSync.enabled: true
+      prowlarr.flaresolverr: {enabled: true, port: 8191}
+    asserts:
+      - equal:
+          path: spec.ingressDeny
+          value: [{fromEndpoints: [{matchExpressions: [
+            {key: app, operator: NotIn, values: [prowlarr, cleanuparr, arr-sync]}]}]}]
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: arr-sync}}]
+            toPorts: [{ports: [{port: "8686", protocol: TCP}]}]
+      - equal:
+          path: spec.egressDeny
+          value:
+            - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [qbittorrent, transmission, prowlarr, plex]}]}]
+            - toEndpoints: [{matchLabels: {app: prowlarr}}]
+              toPorts: [{ports: [{port: "8191", protocol: TCP}]}]
+  - it: lets named pods of the namespace through
+    template: templates/network-policies/lidarr.cnp.yaml
+    set:
+      lidarr.networkPolicy: {ingressApps: ["1"], egressApps: [my-metadata, "2"]}
+      prowlarr.flaresolverr.enabled: false
+    asserts:
+      - equal:
+          path: spec.ingressDeny[0].fromEndpoints[0].matchExpressions[0].values
+          value: [prowlarr, cleanuparr, arr-sync, "1"]
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: "1"}}]
+            toPorts: [{ports: [{port: "8686", protocol: TCP}]}]
+      - notContains: {path: spec.ingress, content: {fromEndpoints: [{matchLabels: {app: arr-sync}}]}, any: true}
+      - lengthEqual: {path: spec.egressDeny, count: 1}
+      - equal:
+          path: spec.egressDeny[0].toEndpoints[0].matchExpressions[0].values
+          value: [qbittorrent, transmission, prowlarr, plex, my-metadata, "2"]
+      - contains: {path: spec.egress, content: {toEndpoints: [{matchLabels: {app: my-metadata}}]}}
+      - contains: {path: spec.egress, content: {toEndpoints: [{matchLabels: {app: "2"}}]}}
+      - notContains: {path: spec.egress, content: {toEndpoints: [{matchLabels: {app: transmission}}]}, any: true}
+  - it: opens the chart's other torrent client to Lidarr when it is on
+    template: templates/network-policies/lidarr.cnp.yaml
+    set:
+      transmission.enabled: true
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toEndpoints: [{matchLabels: {app: transmission}}]
+            toPorts: [{ports: [{port: "9091", protocol: TCP}]}]
   - it: gives no pod a way to the Kubernetes API
     template: templates/network-policies/default.yaml
     documentIndex: 0
     asserts:
       - lengthEqual: {path: spec.egress, count: 1}
       - notContains: {path: spec.egress, content: {toEntities: [kube-apiserver]}, any: true}
+      - equal: {path: spec.ingress, value: [{fromEndpoints: [{}]}]}
   - it: sends every lookup through the DNS proxy, which the host names in the policies need
     template: templates/network-policies/default.yaml
     documentIndex: 1

@@ -41,6 +41,8 @@ STUCK_AFTER = datetime.timedelta(hours=72)
 WEEKLY_CHECK_DAY = 1
 NEW_RELEASE = datetime.timedelta(days=30)
 LONG_MISSING = datetime.timedelta(days=30)
+# Wished albums that no indexer has must not keep the lossy ones from being searched.
+SEARCH_AGAIN = datetime.timedelta(days=14)
 WISH_COPIES = 90
 # How far back a run still names wishes that were lost earlier and never came back.
 LOST_WINDOW = datetime.timedelta(days=14)
@@ -1209,7 +1211,12 @@ class WishStore:
         return name
 
 
-def vanished(before, artists, present_id):
+def has_wishes(copy):
+    """Tell whether a copy of the wish list holds a wished album."""
+    return any(album["monitored"] for artist in copy["artists"] for album in artist["albums"])
+
+
+def vanished(before, artists, present_id, read_in=False):
     """List the wishes of an older copy that Lidarr no longer has.
 
     An album that is still listed but no longer monitored was switched off by hand and does not count. An entry that
@@ -1220,6 +1227,8 @@ def vanished(before, artists, present_id):
         before: An older copy of the wish list.
         artists: The artists Lidarr has now.
         present_id: Follows a merged id, see `Arr.present_id`. Only without its answer names decide.
+        read_in: Also count albums that are off together with their artist. After a loss of its database Lidarr adds the
+            artists of the files it finds in this state, but a choice made by hand looks the same.
 
     Returns:
         (artist name, album title) tuples; the title is empty for an artist that is gone itself.
@@ -1235,8 +1244,13 @@ def vanished(before, artists, present_id):
             new = by_name.get(old["name"].casefold()) if successor is None else by_id.get(successor)
         if new is None:
             gone.append((old["name"], ""))
-        missing = [album for album in old["albums"] if album["monitored"] and album["id"] not in listed]
+        off = read_in and new is not None and old["monitored"] and not new.monitored
+        missing = [album for album in old["albums"] if album["monitored"] and (
+            album["id"] not in listed or off and not listed[album["id"]].monitored)]
         for album in sorted(missing, key=lambda entry: entry["title"]):
+            if album["id"] in listed:
+                gone.append((old["name"], album["title"]))
+                continue
             successor = present_id("album", album["id"]) if new else ""
             if successor is None:
                 heirs = [item for item in new.albums if item.title.casefold() == album["title"].casefold()]
@@ -1291,7 +1305,7 @@ def keep_wishes(lidarr, store, artists, report, now, write):
     for age, (name, before) in enumerate(store.newest_first(report)):
         if age and (parse_time(before["time"]) or now) < now - LOST_WINDOW:
             break
-        gone = [wish for wish in vanished(before, artists, lidarr.present_id) if wish not in known]
+        gone = [wish for wish in vanished(before, artists, lidarr.present_id, bool(age)) if wish not in known]
         known.update(gone)
         if gone and not age:
             report.finding(f"wishes vanished: {name_wishes(gone)}; unless you removed them, run restore {name}")
@@ -1361,20 +1375,35 @@ def compare_albums(expected, tracks, root):
     return findings
 
 
+def replaceable(artist, album, default_profile):
+    """Tell whether the search may look for a better copy of an album with lossy files.
+
+    That needs an artist on the default profile, and no more files than the usual edition has tracks: Lidarr would
+    download that edition and then refuse to import it.
+    """
+    return (artist.quality_profile == default_profile and len(album.files) <= album.usual_tracks
+            and any(file.below_cutoff for file in album.files))
+
+
 def check_artists(artists, root_folder, report):
     """Report artists whose options differ from the root folder's or keep their wishes from being searched."""
+    default_profile = root_folder["defaultQualityProfile"]
     for artist in artists:
-        wished = sum(album.monitored and not album.files for album in artist.albums)
-        if wished and not artist.monitored:
-            # Without the artist's name, because no accept entry may hide a wish that is never searched.
-            report.finding(f"{artist.name}: switched off, so its {wished} wished albums are never searched")
-        if artist.quality_profile != root_folder["defaultQualityProfile"]:
+        if not artist.monitored:
+            missing = sum(album.monitored and not album.files for album in artist.albums)
+            lossy = sum(album.monitored and replaceable(artist, album, default_profile) for album in artist.albums)
+            if missing:
+                # Without the artist's name, because no accept entry may hide a wish that is never searched.
+                report.finding(f"{artist.name}: switched off, so its {missing} wished albums are never searched")
+            if lossy:
+                report.note(f"{artist.name}: switched off, so no better copy of {lossy} wished albums is searched")
+        if artist.quality_profile != default_profile:
             report.finding(f"{artist.name}: quality profile {artist.quality_profile!r}", artist.name)
         if artist.metadata_profile != root_folder["defaultMetadataProfile"]:
             report.finding(f"{artist.name}: metadata profile {artist.metadata_profile!r}", artist.name)
         if artist.new_items != root_folder["defaultNewItemMonitorOption"]:
-            report.finding(f"{artist.name}: new albums are monitored automatically ({artist.new_items})",
-                           artist.name)
+            report.finding(f"{artist.name}: new albums {artist.new_items!r} instead of "
+                           f"{root_folder['defaultNewItemMonitorOption']!r}", artist.name)
 
 
 def check_imports(lidarr, artists, now, report):
@@ -1551,25 +1580,24 @@ def list_only(artists, store, now, report):
 def search_order(artists, now, busy, default_profile):
     """Return the albums to search, the most useful first.
 
-    Wished albums without a file come first: new releases, then the longest unsearched. Lossy albums whose artist is
-    back on the default profile fill the rest, except those with more files than the usual edition has tracks: Lidarr
-    would download that edition and then refuse to import it.
+    Wished albums without a file come first: new releases, then those not searched for SEARCH_AGAIN. Lossy albums
+    follow, then the rest. Within each group the longest unsearched comes first.
     """
     never = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
-    missing, lossy = [], []
+    rows = []
     for artist in artists:
         for album in artist.albums:
             if not (artist.monitored and album.monitored) or album.id in busy:
                 continue
+            searched = album.searched or never
             if not album.files:
                 if album.released and album.released <= now:
-                    missing.append((now - album.released > NEW_RELEASE, album.searched or never, artist, album))
-            elif (artist.quality_profile == default_profile and len(album.files) <= album.usual_tracks
-                  and any(file.below_cutoff for file in album.files)):
-                lossy.append((album.searched or never, artist, album))
-    missing.sort(key=lambda row: row[:2])
-    lossy.sort(key=lambda row: row[0])
-    return [row[-2:] for row in missing] + [row[-2:] for row in lossy]
+                    group = 0 if now - album.released <= NEW_RELEASE else 1 if now - searched >= SEARCH_AGAIN else 3
+                    rows.append((group, searched, artist, album))
+            elif replaceable(artist, album, default_profile):
+                rows.append((2, searched, artist, album))
+    rows.sort(key=lambda row: row[:2])
+    return [row[2:] for row in rows]
 
 
 def search_albums(lidarr, artists, limit, default_profile, now, report):
@@ -1598,12 +1626,15 @@ def search_albums(lidarr, artists, limit, default_profile, now, report):
 
 
 # -- restore ----------------------------------------------------------------------------------------
-def wait_for_refresh(lidarr):
-    """Wait until Lidarr has finished reading artists and folders."""
+def wait_for_refresh(lidarr, note=""):
+    """Wait until Lidarr has finished reading artists and folders, and say so when it has to."""
     deadline = time.monotonic() + REFRESH_TIMEOUT
     while any(command["status"] in ("queued", "started") and command["name"] in
               ("RefreshArtist", "BulkRefreshArtist", "RefreshAlbum", "BulkRefreshAlbum", "RescanFolders")
               for command in lidarr.api.get("command")):
+        if note:
+            log(f"NOTE {note}")
+            note = ""
         if time.monotonic() > deadline:
             raise Fail(EXIT_ERROR, f"lidarr: refresh runs longer than {REFRESH_TIMEOUT} s")
         time.sleep(2)
@@ -1621,19 +1652,26 @@ class Restore:
         self.copy = copy
         self.failed = 0
 
-    def _profile(self, path, wished, default):
-        names = {item["name"] for item in self.api.get(path)}
-        return self.lidarr.profile_id(path, wished if wished in names else default)
+    def _profiles(self, wish):
+        """Return the ids of the artist's two profiles; one that is gone becomes the root folder's default."""
+        defaults = next(iter(self.lidarr.desired["rootfolder"].values()))
+        ids = {}
+        for path, name, default, field in (
+                ("qualityprofile", wish["qualityProfile"], defaults["defaultQualityProfile"], "qualityProfileId"),
+                ("metadataprofile", wish["metadataProfile"], defaults["defaultMetadataProfile"], "metadataProfileId")):
+            known = {item["name"] for item in self.api.get(path)}
+            ids[field] = self.lidarr.profile_id(path, name if name in known else default)
+        return ids
 
-    def _add(self, path, label, body):
-        """Add one object and return it, or None when Lidarr refuses it.
+    def _send(self, method, path, label, body):
+        """Send one change and return the answer, or None when Lidarr refuses it.
 
         Raises:
             HttpError: When Lidarr does not answer at all or refuses the key.
         """
         log(f"RESTORE {label}")
         try:
-            return self.api.call("POST", path, body)
+            return self.api.call(method, path, body)
         except HttpError as exc:
             if exc.status in (0, 401):
                 raise
@@ -1641,37 +1679,64 @@ class Restore:
             log(f"FAILED {label}: {exc.message}")
             return None
 
+    def _change(self, number, label, change):
+        """Change some fields of an artist, if they differ."""
+        raw = self.api.get(f"artist/{number}")
+        change = {key: value for key, value in change.items() if raw[key] != value}
+        if change:
+            self._send("PUT", f"artist/{number}", f"{label}: {', '.join(change)}", {**raw, **change})
+
     def run(self):
-        """Restore the artists, then the wishes of each.
+        """Restore the artists with their options, then the wishes of each.
 
         Returns:
-            The number of entries Lidarr refused.
+            The number of entries that are not back.
         """
-        root, defaults = next(iter(self.lidarr.desired["rootfolder"].items()))
-        added = []
+        artists = self._artists()
+        wished = back = 0
+        for number, wish in artists:
+            ids = self._albums(number, wish)
+            wished += sum(album["monitored"] for album in wish["albums"])
+            back += sum(album["monitored"] and album["id"] in ids for album in self.api.get("album", artistId=number))
+        for number, wish in artists:
+            # Set earlier it would turn the whole first listing into wishes.
+            self._change(number, f"artist {wish['name']}", {"monitorNewItems": wish["monitorNewItems"]})
+        log(f"restore: {self.failed} entries refused, Lidarr has {len(artists)} of {len(self.copy['artists'])} artists "
+            f"and {back} of {wished} wishes")
+        return self.failed or wished - back
+
+    def _artists(self):
+        """Add the artists that are missing, switch the others on, and return (Lidarr's id, wish) for all it has."""
+        root = next(iter(self.lidarr.desired["rootfolder"]))
+        refused, found = set(), []
+        # Lidarr's own import of files it finds adds their artists too, switched off and with the default options.
+        wait_for_refresh(self.lidarr, "waiting until Lidarr has finished reading artists and folders")
+        # After a restart in the middle of it some artists still wait for "monitor none", which would undo the restore.
+        if unfinished := [raw["id"] for raw in self.api.get("artist") if raw.get("addOptions")]:
+            self.lidarr.run_command("RefreshArtist", REFRESH_TIMEOUT, artistIds=unfinished, isNewArtist=True)
+            wait_for_refresh(self.lidarr)
         for wish in self.copy["artists"]:
             # Lidarr also finds an artist by an id that MusicBrainz has merged into another one.
-            if self.api.get("artist", mbId=wish["id"]):
-                continue
-            artist = self._add("artist", f"artist {wish['name']}", {
-                "foreignArtistId": wish["id"], "artistName": wish["name"], "rootFolderPath": root,
-                # Automatic new albums would turn the whole first listing into wishes; the choice follows below.
-                "monitored": wish["monitored"], "monitorNewItems": "none",
-                "qualityProfileId": self._profile("qualityprofile", wish["qualityProfile"],
-                                                  defaults["defaultQualityProfile"]),
-                "metadataProfileId": self._profile("metadataprofile", wish["metadataProfile"],
-                                                   defaults["defaultMetadataProfile"])})
-            if artist and wish["monitorNewItems"] != "none":
-                added.append((artist["id"], wish["monitorNewItems"]))
+            if not self.api.get("artist", mbId=wish["id"]) and not self._send(
+                    "POST", "artist", f"artist {wish['name']}", {
+                        "foreignArtistId": wish["id"], "artistName": wish["name"], "rootFolderPath": root,
+                        "monitored": wish["monitored"], "monitorNewItems": "none", **self._profiles(wish)}):
+                refused.add(wish["id"])
         # The refresh of a new artist would delete an album that is added while it runs.
         wait_for_refresh(self.lidarr)
         for wish in self.copy["artists"]:
-            found = self.api.get("artist", mbId=wish["id"])
-            if found:
-                self._albums(found[0]["id"], wish)
-        for number, choice in added:
-            self.api.call("PUT", f"artist/{number}", {**self.api.get(f"artist/{number}"), "monitorNewItems": choice})
-        return self.failed
+            raw = self.api.get("artist", mbId=wish["id"])
+            if raw:
+                found.append((raw[0]["id"], wish))
+                if wish["monitored"] and not raw[0]["monitored"]:
+                    self._change(raw[0]["id"], f"artist {wish['name']}", {
+                        "monitored": True, "monitorNewItems": "none", **self._profiles(wish)})
+            elif wish["id"] not in refused:
+                self.failed += 1
+                log(f"FAILED artist {wish['name']}: Lidarr does not list it after adding it")
+        # Another metadata profile starts a refresh.
+        wait_for_refresh(self.lidarr)
+        return found
 
     def _find(self, mbid):
         """Return the album with this id, or the one MusicBrainz has merged it into, as a list."""
@@ -1682,12 +1747,12 @@ class Restore:
         return found
 
     def _albums(self, artist, wish):
-        """Add the missing albums of one artist, wished or not, and switch its wishes on."""
-        silent = []
+        """Add the missing albums of one artist, wished or not, switch its wishes on, and return their ids in Lidarr."""
+        silent, wished = [], set()
         for album in wish["albums"]:
             label = f"{wish['name']} - {album['title']}"
             found = self._find(album["id"])
-            if not found and self._add("album", f"album {label}", {
+            if not found and self._send("POST", "album", f"album {label}", {
                     "foreignAlbumId": album["id"], "title": album["title"], "monitored": album["monitored"],
                     "anyReleaseOk": True, "artist": self.api.get(f"artist/{artist}"), "releases": [], "images": [],
                     "links": [], "genres": [], "secondaryTypes": [], "addOptions": {"searchForNewAlbum": False}}):
@@ -1702,8 +1767,11 @@ class Restore:
                 silent.append(found[0]["id"])
             if found:
                 self._edition(found[0]["id"], label, album)
+            if found and album["monitored"]:
+                wished.add(found[0]["id"])
         if silent:
             self.api.call("PUT", "album/monitor", {"albumIds": silent, "monitored": True})
+        return wished
 
     def _edition(self, number, label, album):
         """Choose the edition of the copy for an album without files; Lidarr would unlink the files of others."""
@@ -1786,9 +1854,15 @@ def run(args, now):
         if not (args.copy and lidarr):
             log(f"NOTE copies: {', '.join(store.names()) or 'none'}")
             raise Fail(EXIT_INVALID, "restore needs lidarr and the name of a copy")
-        failed = Restore(lidarr, store.load(args.copy)).run()
-        log(f"restore: {failed} entries refused")
-        return EXIT_FINDINGS if failed else EXIT_OK
+        copy = store.load(args.copy)
+        if not has_wishes(copy):
+            # The runs after a loss save what is left; restoring such a copy would do nothing and look fine.
+            hint = next((name for name, other in store.newest_first(report) if has_wishes(other)), "none")
+            hint = f"{args.copy} holds no wish; the newest copy with wishes: {hint}"
+            if all(lidarr.api.get("artist", mbId=artist["id"]) for artist in copy["artists"]):
+                raise Fail(EXIT_INVALID, hint)
+            report.note(hint)
+        return EXIT_FINDINGS if Restore(lidarr, copy).run() else EXIT_OK
 
     write, faults = args.mode == "apply", []
 

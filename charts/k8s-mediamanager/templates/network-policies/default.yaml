@@ -12,14 +12,12 @@ metadata:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "network-policy") | nindent 4 }}
 spec:
   description: >-
-    Namespace baseline: default deny, allow intra-namespace
-    and ingress from gateway proxy.
+    Namespace baseline: default deny, allow intra-namespace. The gateway proxy has a rule with a port in the policy of
+    each app that has a route.
   endpointSelector: {}
   ingress:
     - fromEndpoints:
         - {}           # same-namespace pods
-    - fromEntities:
-        - ingress      # gateway proxy
   egress:
     - toEndpoints:
         - {}           # same-namespace pods

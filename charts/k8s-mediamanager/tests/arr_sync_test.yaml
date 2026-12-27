@@ -140,11 +140,20 @@ tests:
     template: templates/prometheusrule.yaml
     asserts:
       - equal: {path: "spec.groups[0].rules[1].alert", value: KmmArrSyncStale}
-      - equal: {path: "spec.groups[0].rules[1].labels", value: {severity: warning, cadence: daily}}
+      - equal: {path: "spec.groups[0].rules[1].labels", value: {severity: warning}}
       - matchRegex:
           path: spec.groups[0].rules[1].expr
           pattern: 'absent\(kube_cronjob_created\{namespace="media", cronjob="kmm-k8s-mediamanager-arr-sync"\}\)'
+      - matchRegex: {path: "spec.groups[0].rules[1].expr", pattern: '> 48 \* 3600\)'}
+      - equal: {path: "spec.groups[0].rules[1].for", value: 2h}
       - matchRegex: {path: "spec.groups[0].rules[0].expr", pattern: RecyclingBinCheck}
+  - it: gives the alert about the daily job the labels of your routing
+    template: templates/prometheusrule.yaml
+    set:
+      global.prometheusRule.dailyAlertLabels: {repeat: daily}
+    asserts:
+      - equal: {path: "spec.groups[0].rules[1].labels", value: {severity: warning, repeat: daily}}
+      - notExists: {path: "spec.groups[0].rules[0].labels.repeat"}
   # Guards. A values error fails the first template Helm renders, the CronJob.
   - it: refuses an unknown mode
     template: templates/arr-sync/cronjob.yaml

@@ -1,6 +1,7 @@
 {{- if .Values.lidarr.enabled }}
+{{- $policy := .Values.lidarr.networkPolicy | default dict }}
 ---
-### LIDARR: ingress from gateway + prowlarr + cleanuparr, egress to qbittorrent, plex + its metadata server
+### LIDARR: ingress from gateway + prowlarr + cleanuparr + arr-sync, egress to the torrent client, prowlarr, plex + its metadata server
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -8,6 +9,9 @@ metadata:
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "lidarr") | nindent 4 }}
 spec:
+  description: >-
+    The namespace baseline admits all traffic inside the namespace and allow rules only add to it, so the deny rules
+    keep every other pod of the namespace out, and Lidarr away from them.
   endpointSelector:
     matchLabels:
       app: lidarr
@@ -36,6 +40,24 @@ spec:
             - port: {{ .Values.lidarr.service.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- if (.Values.arrSync).enabled }}
+    - fromEndpoints:
+        - matchLabels:
+            app: arr-sync
+      toPorts:
+        - ports:
+            - port: {{ .Values.lidarr.service.port | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- range $policy.ingressApps }}
+    - fromEndpoints:
+        - matchLabels:
+            app: {{ . | quote }}
+      toPorts:
+        - ports:
+            - port: {{ $.Values.lidarr.service.port | quote }}
+              protocol: TCP
+    {{- end }}
     {{- if .Values.lidarr.metrics.enabled }}
     - fromEntities:
         - cluster
@@ -44,6 +66,12 @@ spec:
             - port: {{ .Values.lidarr.metrics.port | quote }}
               protocol: TCP
     {{- end }}
+  ingressDeny:
+    - fromEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: {{ concat (list "prowlarr" "cleanuparr" "arr-sync") ($policy.ingressApps | default list) | toJson }}
   egress:
     {{- if .Values.qbittorrent.enabled }}
     - toEndpoints:
@@ -52,6 +80,15 @@ spec:
       toPorts:
         - ports:
             - port: {{ .Values.qbittorrent.service.webui.port | quote }}
+              protocol: TCP
+    {{- end }}
+    {{- if .Values.transmission.enabled }}
+    - toEndpoints:
+        - matchLabels:
+            app: transmission
+      toPorts:
+        - ports:
+            - port: {{ .Values.transmission.service.rpc.port | quote }}
               protocol: TCP
     {{- end }}
     {{- if .Values.prowlarr.enabled }}
@@ -72,17 +109,38 @@ spec:
             - port: {{ .Values.plex.service.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- range $policy.egressApps }}
+    - toEndpoints:
+        - matchLabels:
+            app: {{ . | quote }}
+    {{- end }}
     - toFQDNs:
         {{- /* Metadata, covers, the clock check, and the token check of the Plex connection. No GitHub: plugins and
         updates come from there. */}}
         - matchPattern: "*.lidarr.audio"
         - matchName: "lidarr.servarr.com"
         - matchName: "plex.tv"
-        {{- with (.Values.lidarr.networkPolicy).egressFQDNs }}
+        {{- with $policy.egressFQDNs }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
       toPorts:
         - ports:
             - port: "443"
               protocol: TCP
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: {{ concat (list "qbittorrent" "transmission" "prowlarr" "plex") ($policy.egressApps | default list) | toJson }}
+    {{- if and .Values.prowlarr.enabled (.Values.prowlarr.flaresolverr).enabled }}
+    # Prowlarr's sidecar opens any website for whoever asks, past the list of hosts above.
+    - toEndpoints:
+        - matchLabels:
+            app: prowlarr
+      toPorts:
+        - ports:
+            - port: {{ .Values.prowlarr.flaresolverr.port | quote }}
+              protocol: TCP
+    {{- end }}
 {{- end }}

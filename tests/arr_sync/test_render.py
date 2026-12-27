@@ -35,6 +35,18 @@ def music_values():
         "arrSync": {"enabled": True, "mode": "apply", "apps": apps}}
 
 
+def routed_values():
+    """Return values that give every app of the chart a route through one of the two gateways."""
+    apps = ("sonarr", "radarr", "prowlarr", "plex", "cleanuparr", "tautulli", "transmission", "bindery", "bookorbit")
+    values = {**music_values(), "gateway": {"restricted": {"enabled": True}, "public": {"enabled": True}}}
+    for name in (*apps, "lidarr", "qbittorrent"):
+        values[name] = {**values.get(name, {}), "enabled": True}
+    values["bindery"]["existingSecret"] = "bindery"
+    values["bookorbit"].update(existingSecret="bookorbit", database={
+        "host": "db", "existingSecret": "bookorbit-db", "podLabels": {"io.kubernetes.pod.namespace": "db"}})
+    return values
+
+
 def render(values):
     """Return the rendered objects as (kind, name) -> object."""
     with tempfile.NamedTemporaryFile("w", suffix=".json") as handle:
@@ -76,6 +88,7 @@ class RenderTest(unittest.TestCase):
     def setUpClass(cls):
         cls.music = render(music_values())
         cls.plain = render({"qbittorrent": CLIENT})
+        cls.routed = render(routed_values())
 
     def test_every_reference_exists(self):
         """A pod that names a missing ConfigMap or Secret would never start."""
@@ -121,6 +134,35 @@ class RenderTest(unittest.TestCase):
         for name, wanted in monitors.items():
             hits = sum(wanted.items() <= labels.items() for labels in services)
             self.assertEqual(hits, 1, name)
+
+    def test_every_route_has_its_own_rule(self):
+        """The gateway reaches the app of each route on the port of the route, and no rule opens or closes all ports."""
+        doors, closed = {}, set()
+        # Both wider entities contain the gateways.
+        gateways = {"ingress", "cluster", "all"}
+        for (kind, name), item in self.routed.items():
+            if kind != "CiliumNetworkPolicy":
+                continue
+            for rule in item["spec"].get("ingressDeny") or []:
+                if gateways & set(rule.get("fromEntities") or []):
+                    closed.add(item["spec"]["endpointSelector"]["matchLabels"]["app"])
+            for rule in item["spec"].get("ingress") or []:
+                if gateways & set(rule.get("fromEntities") or []):
+                    self.assertTrue(rule.get("toPorts"), f"{name} opens every port to the gateways")
+                    app = item["spec"]["endpointSelector"]["matchLabels"]["app"]
+                    doors.setdefault(app, set()).update(
+                        int(port["port"]) for entry in rule["toPorts"] for port in entry["ports"])
+        services = {name: item["spec"] for (kind, name), item in self.routed.items() if kind == "Service"}
+        routes = [item for (kind, _), item in self.routed.items() if kind == "HTTPRoute"]
+        self.assertEqual(len(routes), 11)
+        for route in routes:
+            for backend in (entry for rule in route["spec"]["rules"] for entry in rule.get("backendRefs") or []):
+                service = services[backend["name"]]
+                target = next(port.get("targetPort", port["port"]) for port in service["ports"]
+                              if port["port"] == backend["port"])
+                app = service["selector"]["app"]
+                self.assertIn(target if isinstance(target, int) else backend["port"], doors.get(app, ()), app)
+                self.assertNotIn(app, closed)
 
     def test_containers_are_restricted(self):
         """The new job and Lidarr fit the restricted Pod Security profile and have limits."""

@@ -31,21 +31,25 @@ spec:
             description: 'The app stops grabbing or importing while this fires; its System > Status page names the fault.'
         {{- if (.Values.arrSync).enabled }}
         {{- $selector := printf "namespace=\"%s\", cronjob=\"%s\"" .Release.Namespace (include "k8s-mediamanager.arrSync.name" .) }}
-        # A finding fails the Job, which KubeJobFailed reports; this rule covers the runs that never start or succeed, a
-        # forgotten suspension included. Quiet while kube-state-metrics itself is away.
+        # A finding fails the Job, which KubeJobFailed reports; two days keep this rule quiet after a single failure. It
+        # covers the runs that never start or succeed, a forgotten suspension included. Quiet while kube-state-metrics
+        # itself is away.
         - alert: KmmArrSyncStale
           expr: >-
             (time() - (
               max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{ {{- $selector -}} })
               or max by (namespace, cronjob) (kube_cronjob_created{ {{- $selector -}} })
-            ) > 36 * 3600)
+            ) > 48 * 3600)
             or (absent(kube_cronjob_created{ {{- $selector -}} }) unless on () absent(kube_cronjob_created))
-          for: 15m
+          # Longer than a run may take, so that the run after a single failure still counts.
+          for: 2h
           labels:
             severity: warning
-            cadence: daily
+            {{- with .Values.global.prometheusRule.dailyAlertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           annotations:
-            summary: 'arr-sync: no successful run for 36 hours'
+            summary: 'arr-sync: no successful run for two days'
             description: 'Settings, wish list copies and library checks stand still. The CronJob is suspended or its Jobs fail; the log of the last one names the cause.'
         {{- end }}
 {{- end }}

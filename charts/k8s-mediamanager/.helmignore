@@ -27,3 +27,10 @@ __pycache__/
 
 # helm-unittest suites
 /tests/
+# Private files that must never reach a package
+.env*
+*.key
+*.pem
+*.local.*
+values-*.yaml
+*.tgz

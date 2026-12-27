@@ -626,11 +626,12 @@ class WishesTest(Base):
         self.addCleanup(folder.cleanup)
         self.store = arr_sync.WishStore(folder.name)
 
-    def lost(self, before, after, merged=()):
+    def lost(self, before, after, merged=(), read_in=False):
         """Return what vanished between two libraries, as the log names it; `merged` None is a silent server."""
         def present_id(_, mbid):
             return None if merged is None else dict(merged).get(mbid, "")
-        return arr_sync.name_wishes(arr_sync.vanished(arr_sync.wishes_of(before, NOW, True), after, present_id))
+        return arr_sync.name_wishes(arr_sync.vanished(arr_sync.wishes_of(before, NOW, True), after, present_id,
+                                                      read_in))
 
     def test_removed_wishes_are_named(self):
         """Albums and whole artists count, unmonitored albums do not."""
@@ -640,6 +641,31 @@ class WishesTest(Base):
         self.assertEqual(self.lost(before, [artist("A", [album(1, "One", monitored=False)]), artist("C")]),
                          "A: Two; artist B: Four")
         self.assertEqual(self.lost(before, before[:2]), "artist C")
+
+    def test_an_artist_that_lidarr_read_in_again_has_lost_its_wishes(self):
+        """After a loss of its database Lidarr adds the artists of the files it finds, everything switched off."""
+        before = [artist("A", [album(1, "One", files=9), album(2, "Two")])]
+        off = [album(1, "One", monitored=False, files=9), album(2, "Two", monitored=False)]
+        self.assertEqual(self.lost(before, [artist("A", off, monitored=False)], read_in=True), "A: One, Two")
+        self.assertEqual(self.lost(before, [artist("A", off, monitored=False)]), "")
+        self.assertEqual(self.lost(before, [artist("A", off)], read_in=True), "")
+        self.assertEqual(self.lost(before, [artist("A", before[0].albums, monitored=False)], read_in=True), "")
+        before[0].monitored = False
+        self.assertEqual(self.lost(before, [artist("A", off, monitored=False)], read_in=True), "")
+
+    def test_an_artist_switched_off_by_hand_is_no_finding(self):
+        """The same state is a note against older copies, which name the way back after a loss."""
+        on = artist("A", [album(1, "One", files=9)])
+        off = artist("A", [album(1, "One", monitored=False, files=9)], monitored=False)
+        texts = []
+        for days, state in ((2, [on]), (1, [])):
+            self.store.save(arr_sync.wishes_of(state, NOW - days * DAY, True), NOW - days * DAY)
+            app, report = fake_arr({"artist/lookup": [{}]}), arr_sync.Report()
+            texts.append(captured(arr_sync.keep_wishes, app, self.store, [off], report, NOW, False)[1])
+            self.assertEqual(report.findings, [])
+        self.assertNotIn("vanished", texts[0])
+        self.assertIn("NOTE vanished earlier and still gone, last seen in wishes-2027-01-31T113000Z.json: A: One",
+                      texts[1])
 
     def test_merged_entry_must_keep_the_wish(self):
         """MusicBrainz merged two entries: the survivor counts only when it is wished or there, whatever its name."""
@@ -753,11 +779,14 @@ class ChecksTest(Base):
         odd = [artist("A", [album(1)]), artist("B", quality_profile="MP3"),
                artist("C", new_items="all", metadata_profile="All"),
                artist("D", [album(2), album(3, files=1)], monitored=False),
-               artist("E", [album(4, monitored=False)], monitored=False)]
+               artist("E", [album(4, monitored=False)], monitored=False),
+               artist("F", [album(5, files=[file(quality="MP3-320", below_cutoff=True)]), album(6, files=1)],
+                      monitored=False)]
         report = arr_sync.Report([{"artist": "B", "reason": "exception"}, {"artist": "Z", "reason": "old"}])
         text = captured(arr_sync.check_artists, odd, folder, report)[1]
         self.assertEqual([finding.artist for finding in report.findings], ["C", "C", ""])
         self.assertIn("D: switched off, so its 1 wished albums are never searched", text)
+        self.assertIn("NOTE F: switched off, so no better copy of 1 wished albums is searched", text)
         self.assertIn("ACCEPTED B: quality profile 'MP3' (exception)", text)
         self.assertIn("'Z' covers no finding", captured(report.unused_accepts)[1])
 
@@ -878,10 +907,13 @@ class SearchTest(Base):
     """Few searches, the useful ones first, none into a blocked indexer."""
 
     def test_order(self):
-        """New releases, then the longest unsearched, then lossy albums of the default profile."""
+        """New releases, the longest unsearched, lossy albums of the default profile, then what was searched lately."""
         lossy = [file(quality="MP3-320", below_cutoff=True)]
         library = [
-            artist("A", [album(1, "searched long ago", searched=NOW - 90 * DAY), album(2, "never searched"),
+            artist("A", [album(13, "searched lately", searched=NOW - 13 * DAY),
+                         album(14, "searched yesterday", searched=NOW - DAY),
+                         album(15, "two weeks ago", searched=NOW - 14 * DAY),
+                         album(1, "searched long ago", searched=NOW - 90 * DAY), album(2, "never searched"),
                          album(3, "new", released=NOW - 5 * DAY, searched=NOW - DAY),
                          album(4, "not out yet", released=NOW + 5 * DAY), album(5, "no date", released=None),
                          album(6, "unwanted", monitored=False), album(7, "downloading"), album(8, "lossy", lossy),
@@ -889,7 +921,8 @@ class SearchTest(Base):
             artist("B", [album(10, "exception", lossy)], quality_profile="MP3 allowed"),
             artist("C", [album(11, "switched off")], monitored=False)]
         order = [entry.title for _, entry in arr_sync.search_order(library, NOW, {7}, "Lossless")]
-        self.assertEqual(order, ["new", "never searched", "searched long ago", "lossy"])
+        self.assertEqual(order, ["new", "never searched", "searched long ago", "two weeks ago", "lossy",
+                                 "searched lately", "searched yesterday"])
 
     def search(self, health, statuses=("completed",) * 9, limit=2, check="completed"):
         """Search a library of four wished albums and return (searched ids, text, report)."""
@@ -954,15 +987,18 @@ class RestoreTest(Base):
         self.refuse = {}
         self.brings = {}
         self.merged = {}
-        patch = mock.patch.object(arr_sync, "wait_for_refresh")
+        self.during_wait = []
+        patch = mock.patch.object(arr_sync, "wait_for_refresh", side_effect=lambda *_: (
+            self.during_wait.pop(0)() if self.during_wait else None))
         patch.start()
         self.addCleanup(patch.stop)
 
-    def have(self, name, *albums, added=NOW - 99 * DAY):
+    def have(self, name, *albums, added=NOW - 99 * DAY, monitored=True):
         """Put an artist into the fake Lidarr."""
         number = len(self.artists) + 1
         self.artists[f"artist-{name}"] = {"id": number, "foreignArtistId": f"artist-{name}", "artistName": name,
-                                          "added": added.isoformat(), "monitorNewItems": "none"}
+                                          "added": added.isoformat(), "monitorNewItems": "none",
+                                          "monitored": monitored, "qualityProfileId": 1, "metadataProfileId": 1}
         self.albums[number] = {}
         for title, monitored, files in albums:
             self.put_album(number, title, monitored, files)
@@ -975,12 +1011,13 @@ class RestoreTest(Base):
             "monitored": monitored, "anyReleaseOk": True, "statistics": {"trackFileCount": files},
             "releases": [{"foreignReleaseId": "x", "monitored": True}, {"foreignReleaseId": "y", "monitored": False}]}
 
-    def restore(self, *wishes, unwished=()):
+    def restore(self, *wishes, unwished=(), profile="Gone", takes_effect=True):
         """Restore wishes given as (artist, [(title, edition), ...], new items) and return (failed, writes, text)."""
         def add_artist(body, _):
             if body["foreignArtistId"] in self.refuse:
                 raise arr_sync.HttpError(self.refuse[body["foreignArtistId"]], "lidarr: POST artist: refused")
-            number = self.have(body["foreignArtistId"].removeprefix("artist-"), added=NOW)
+            number = self.have(body["foreignArtistId"].removeprefix("artist-"), added=NOW,
+                               monitored=body["monitored"])
             for title in self.brings.get(body["foreignArtistId"], ()):
                 self.put_album(number, title, False)
             return self.artists[body["foreignArtistId"]]
@@ -994,17 +1031,19 @@ class RestoreTest(Base):
 
         def monitor(body, _):
             for entry in (entry for albums in self.albums.values() for entry in albums.values()):
-                entry["monitored"] = entry["monitored"] or entry["id"] in body["albumIds"]
+                entry["monitored"] = entry["monitored"] or takes_effect and entry["id"] in body["albumIds"]
         table = {"artist": lambda _, params: [raw for raw in self.artists.values()
-                                              if raw["foreignArtistId"] == params["mbId"]],
-                 "album": lambda _, params: [raw for albums in self.albums.values() for raw in albums.values()
-                                             if raw["foreignAlbumId"] == params["foreignAlbumId"]],
+                                              if raw["foreignArtistId"] == (params or {}).get(
+                                                  "mbId", raw["foreignArtistId"])],
+                 "album": lambda _, params: [raw for number, albums in self.albums.items() for raw in albums.values()
+                                             if raw["foreignAlbumId"] == params.get("foreignAlbumId")
+                                             or number == params.get("artistId")],
                  "album/lookup": lambda _, params: [
                      {"foreignAlbumId": self.merged[mbid]} for mbid in (params["term"].removeprefix("lidarr:"),)
                      if mbid in self.merged],
-                 "qualityprofile": [{"id": 1, "name": "Lossless"}], ("PUT", "album/monitor"): monitor,
-                 "metadataprofile": [{"id": 1, "name": "Standard"}], ("POST", "artist"): add_artist,
-                 ("POST", "album"): add_album}
+                 "qualityprofile": [{"id": 1, "name": "Lossless"}, {"id": 2, "name": "MP3"}],
+                 "metadataprofile": [{"id": 1, "name": "Standard"}], ("PUT", "album/monitor"): monitor,
+                 ("POST", "artist"): add_artist, ("POST", "album"): add_album}
         app = fake_arr(table, {"rootfolder": {"/music": {"defaultQualityProfile": "Lossless",
                                                          "defaultMetadataProfile": "Standard"}}})
         original = app.api.call
@@ -1013,15 +1052,22 @@ class RestoreTest(Base):
             if method == "PUT" and path.startswith("album/1"):
                 next(raw for albums in self.albums.values() for raw in albums.values()
                      if raw["id"] == int(path[6:])).update(copy.deepcopy(body))
-            if method == "GET" and path.startswith("artist/"):
-                return next(raw for raw in self.artists.values() if raw["id"] == int(path[7:]))
+            if path.startswith("artist/"):
+                raw = next(raw for raw in self.artists.values() if raw["id"] == int(path[7:]))
+                if method == "GET":
+                    return copy.deepcopy(raw)
+                if raw["foreignArtistId"] in self.refuse:
+                    app.api.calls.append((method, path, body, params))
+                    raise arr_sync.HttpError(self.refuse[raw["foreignArtistId"]], f"lidarr: PUT {path}: refused")
+                raw.update(copy.deepcopy(body))
             if method == "GET" and path.startswith("album/1"):
                 return copy.deepcopy(next(raw for albums in self.albums.values() for raw in albums.values()
                                           if raw["id"] == int(path[6:])))
             return original(method, path, body, params, headers)
         app.api.call = call
         record = {"time": (NOW - DAY).isoformat(), "artists": [
-            {"id": f"artist-{name}", "name": name, "monitored": True, "monitorNewItems": new, "qualityProfile": "Gone",
+            {"id": f"artist-{name}", "name": name, "monitored": name not in unwished, "monitorNewItems": new,
+             "qualityProfile": profile,
              "metadataProfile": "Standard", "albums": [
                  {"id": f"album-{title}", "title": title, "monitored": title not in unwished, "release": edition,
                   "anyReleaseOk": True}
@@ -1086,6 +1132,76 @@ class RestoreTest(Base):
         self.assertEqual(self.monitored(), ["Lost", "Off", "There"])
         self.assertIn("RESTORE wish A - Off", text)
 
+    def test_artists_are_switched_on(self):
+        """Lidarr's own import of a filled library adds its artists switched off; no artist is switched off."""
+        self.have("A", ("One", True, 9), monitored=False)
+        self.have("B", ("Two", True, 9), monitored=False)
+        self.have("C", ("Three", True, 9))
+        self.have("D", ("Four", True, 9))
+        _, writes, text = self.restore(("A", [("One", "")], "none"), ("B", [("Two", "")], "none"),
+                                       ("C", [("Three", "")], "none"), ("D", [("Four", "")], "none"),
+                                       unwished=("B", "C"))
+        self.assertEqual([(method, path, body["artistName"], body["monitored"]) for method, path, body in writes],
+                         [("PUT", "artist/1", "A", True)])
+        self.assertIn("RESTORE artist A: monitored\n", text)
+        self.assertIn("restore: 0 entries refused, Lidarr has 4 of 4 artists and 4 of 4 wishes", text)
+
+    def test_lidarrs_own_import_comes_first(self):
+        """It adds the artist switched off and with the default profile, which would otherwise win over the copy."""
+        self.during_wait = [lambda: self.have("A", ("One", False, 9), monitored=False)]
+        failed, writes, text = self.restore(("A", [("One", "")], "all"), profile="MP3")
+        self.assertEqual([(method, path) for method, path, _ in writes],
+                         [("PUT", "artist/1"), ("PUT", "album/monitor"), ("PUT", "artist/1")])
+        self.assertEqual((failed, self.monitored()), (0, ["One"]))
+        self.assertEqual({key: self.artists["artist-A"][key] for key in ("monitored", "qualityProfileId",
+                                                                         "monitorNewItems")},
+                         {"monitored": True, "qualityProfileId": 2, "monitorNewItems": "all"})
+        self.assertIn("RESTORE artist A: monitored, qualityProfileId\n", text)
+
+    def test_options_of_an_artist_that_is_on_stay(self):
+        """Only what is off is switched on again: another profile may be a choice made since the copy."""
+        self.have("A", ("One", True, 9))
+        for choice in ("all", "none"):
+            writes = self.restore(("A", [("One", "")], choice), profile="MP3")[1]
+            self.assertEqual([(path, body["monitorNewItems"]) for _, path, body in writes], [("artist/1", choice)])
+        self.assertEqual(self.artists["artist-A"]["qualityProfileId"], 1)
+
+    def test_an_import_that_broke_off_is_finished_first(self):
+        """Lidarr applies "monitor none" at the next scan of an artist, which would undo the restore."""
+        self.have("A", ("One", False, 9), monitored=False)
+        self.artists["artist-A"]["addOptions"] = {"monitor": "none"}
+        ran = []
+        with mock.patch.object(arr_sync.Arr, "run_command", side_effect=lambda name, _, **fields: (
+                ran.append((name, fields)), self.artists["artist-A"].pop("addOptions"))):
+            self.restore(("A", [("One", "")], "none"))
+            self.restore(("A", [("One", "")], "none"))
+        self.assertEqual(ran, [("RefreshArtist", {"artistIds": [1], "isNewArtist": True})])
+        self.assertEqual(self.monitored(), ["One"])
+
+    def test_a_wish_that_does_not_stick_is_a_failure(self):
+        """Lidarr's answer to the change proves nothing, only its list does."""
+        self.have("A", ("One", False, 9), ("Two", True, 9))
+        failed, _, text = self.restore(("A", [("One", ""), ("Two", "")], "none"), takes_effect=False)
+        self.assertEqual(failed, 1)
+        self.assertIn("restore: 0 entries refused, Lidarr has 1 of 1 artists and 1 of 2 wishes", text)
+
+    def test_a_refused_switch_does_not_stop_the_rest(self):
+        """The other artists and all wishes come back."""
+        self.have("A", ("One", False, 9), monitored=False)
+        self.have("B", ("Two", False, 9), monitored=False)
+        self.refuse = {"artist-A": 400}
+        failed, _, text = self.restore(("A", [("One", "")], "none"), ("B", [("Two", "")], "none"))
+        self.assertEqual((failed, self.monitored(), self.artists["artist-B"]["monitored"]), (1, ["One", "Two"], True))
+        self.assertIn("FAILED artist A: monitored: lidarr: PUT artist/1: refused", text)
+
+    def test_an_artist_that_is_dropped_again_is_a_failure(self):
+        """Lidarr can accept an artist and delete it in the refresh that follows."""
+        self.during_wait = [lambda: None, lambda: self.artists.pop("artist-A")]
+        failed, _, text = self.restore(("A", [("One", "")], "none"), ("B", [("Two", "")], "none"))
+        self.assertEqual((failed, self.monitored()), (1, ["Two"]))
+        self.assertIn("FAILED artist A: Lidarr does not list it after adding it", text)
+        self.assertIn("Lidarr has 1 of 2 artists and 1 of 1 wishes", text)
+
     def test_new_artist_gets_only_its_wishes(self):
         """Automatic new albums are switched on after the first listing, or every album would be a wish."""
         self.brings = {"artist-A": ("One", "Two", "Three")}
@@ -1101,7 +1217,8 @@ class RestoreTest(Base):
         """An interrupted restore is simply started again."""
         wish = ("A", [("One", "y"), ("Two", "")], "none")
         self.restore(wish)
-        self.assertEqual(self.restore(wish)[1:], ([], ""))
+        self.assertEqual(self.restore(wish)[1:], (
+            [], "arr-sync: restore: 0 entries refused, Lidarr has 1 of 1 artists and 2 of 2 wishes\n"))
 
     def test_edition_that_is_gone(self):
         """An edition MusicBrainz has deleted must not pin the album to another one."""
@@ -1134,7 +1251,8 @@ class RunTest(Base):
             naming.update(body if changes.get("takes_effect", True) else {})
         api = FakeApi({
             "system/status": {"version": changes.get("version", "4.0")}, "config/naming": lambda *_: naming,
-            ("PUT", "config/naming/1"): put, "rootfolder": [folder], "artist": [], "trackfile": [],
+            ("PUT", "config/naming/1"): put, "rootfolder": [folder], "trackfile": [],
+            "artist": changes.get("artists", []),
             "qualityprofile": [{"id": 1, "name": "Lossless"}], "metadataprofile": [{"id": 1, "name": "Standard"}],
             "queue": {"records": []}, "artist/lookup": [{"artistName": "x"}], "health": [],
             "identity": changes.get("identity"), "library/sections": {
@@ -1160,8 +1278,8 @@ class RunTest(Base):
                     mock.patch.object(arr_sync, "check_stuck") as self.stuck, \
                     mock.patch.object(arr_sync, "check_indexers") as self.indexers, \
                     mock.patch.object(arr_sync, "search_albums") as search:
-                code, text = captured(arr_sync.main, [mode, "--desired", str(path), "--state", root,
-                                                      "--secrets-root", root])
+                code, text = captured(arr_sync.main, [mode, *changes.get("arguments", ()), "--desired", str(path),
+                                                      "--state", root, "--secrets-root", root])
             return code, api.writes(), text, len(list(pathlib.Path(root).glob("wishes-*"))), search.called
 
     def test_other_version_of_plex_does_not_cost_lidarrs_part(self):
@@ -1233,6 +1351,35 @@ class RunTest(Base):
         code, writes, text, _, _ = self.run_mode("restore")
         self.assertEqual((code, writes), (arr_sync.EXIT_INVALID, []))
         self.assertIn("NOTE copies: none", text)
+
+    def test_restore_refuses_a_copy_that_changes_nothing(self):
+        """The runs after a loss save copies without wishes; the refusal names the newest one that helps."""
+        def wishes(*flags):
+            return {"schema": arr_sync.WISHES_SCHEMA, "time": NOW.isoformat(), "artists": [
+                {"id": "a", "name": "A", "monitored": True,
+                 "albums": [{"id": "b", "title": "B", "monitored": flag} for flag in flags]}] if flags else []}
+
+        def restore(first, *others, there=True):
+            with tempfile.TemporaryDirectory() as folder, mock.patch.object(arr_sync, "Restore") as stand_in, \
+                    mock.patch.object(arr_sync.WishStore, "newest_first", return_value=iter(others)):
+                path = pathlib.Path(folder) / "copy.json"
+                path.write_text(json.dumps(first), encoding="utf-8")
+                stand_in.return_value.run.return_value = 0
+                code, _, text = self.run_mode("restore", arguments=[str(path)],
+                                              artists=[{"id": 1}] if there else [])[:3]
+                return code, stand_in.called, text
+        hint = "copy.json holds no wish; the newest copy with wishes: "
+        code, started, text = restore(wishes(False), ("empty", wishes(False)), ("good", wishes(True)))
+        self.assertEqual((code, started), (arr_sync.EXIT_INVALID, False))
+        self.assertIn(f"{hint}good\n", text)
+        code, started, text = restore(wishes())
+        self.assertEqual((code, started), (arr_sync.EXIT_INVALID, False))
+        self.assertIn(f"{hint}none\n", text)
+        # An artist without wishes that Lidarr has lost comes back, whatever older copies hold.
+        code, started, text = restore(wishes(False), ("good", wishes(True)), there=False)
+        self.assertEqual((code, started), (arr_sync.EXIT_OK, True))
+        self.assertRegex(text, f"NOTE .*{hint}good\n")
+        self.assertEqual(restore(wishes(True, False))[:2], (arr_sync.EXIT_OK, True))
 
     def test_errors_hide_secrets(self):
         """Messages and tracebacks go through the same mask."""

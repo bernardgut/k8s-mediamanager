@@ -878,6 +878,24 @@ good.
 Lidarr finds, names and tags albums, qBittorrent downloads them, Plex plays them. A daily job, `arr-sync`, writes the
 settings of Lidarr, of Prowlarr's link to it and of the Plex music library from the Helm values, and checks the result.
 
+Upgrading to 2.13.0:
+
+- Lidarr exchanges data only with the apps of this chart that belong to it: qBittorrent or Transmission, Prowlarr, Plex,
+  Cleanuparr and `arr-sync`. Name a dashboard or request app of yours that asks Lidarr in `lidarr.networkPolicy.ingressApps`, and
+  a server that Lidarr asks in `egressApps`, both by the label `app` of their pods. A pod without this label needs one, for
+  example through `podLabels` of its chart: an allow policy of your own does not help, because the deny rules win.
+- The gateway reaches only the apps of this chart, each on its own port. Any other pod of this namespace behind a route (a
+  dashboard, a request app, a certificate solver) needs a CiliumNetworkPolicy that admits `fromEntities: [ingress]` on its port,
+  and so does a route of yours to another port of an app.
+- Transmission has a policy for the gateway and its metrics. Peers and trackers stay closed, as before: open them with a policy
+  of your own.
+- The alerts about daily jobs have no label `cadence` any more. Set labels for your own routing in
+  `global.prometheusRule.dailyAlertLabels`.
+- With `gateway.restricted.proxyCIDRs`, each \*arr app that has `auth.existingSecret` redirects to `https://` and logs the
+  visitor's address. Its pod restarts once.
+- `arr-sync` names wishes as lost when Lidarr has read an artist in again by itself, and `restore` brings back the artists'
+  options as well. It refuses a copy without wishes and says in its last line what Lidarr has.
+
 Upgrading to 2.12.0:
 
 - Lidarr's default image is a pinned stable release instead of a rolling build with plugins. Whoever sets
@@ -934,7 +952,7 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 |---|---|---|
 | `arrSync.mode` | `plan` | `plan` prints the differences and runs the checks; `apply` also writes, saves the wish list and searches |
 | `arrSync.suspend` | `false` | stops the schedule |
-| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then the longest unsearched, then lossy albums whose artist is back on the default profile |
+| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist is back on the default profile |
 | `arrSync.accept` | `[]` | known deviations; they are printed but do not fail the run. `{artist: ..., reason: ...}` covers the options of an artist, `{folder: /music/..., reason: ...}` the findings of one album |
 | `arrSync.state` | Lidarr's claim, `arr-sync` | folder of the wish list copies; the job mounts nothing else of the claim |
 | `arrSync.apps.<app>.version` | | the version the settings were tested with; an app of any other version is not written to |
@@ -953,18 +971,19 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 A run fails when it finds something, so the usual alert for failed Jobs reports it; the log names each finding. When only
 Prowlarr or Plex fails, Lidarr's part still runs: settings, wish list and checks. Plex's trash is emptied only in a run
 without findings, because its entries hold the play counts of files that may come back.
-`KmmArrSyncStale` (with `global.prometheusRule.enabled`) fires when no run succeeded for 36 hours; it needs
+`KmmArrSyncStale` (with `global.prometheusRule.enabled`) fires when no run succeeded for two days; it needs
 kube-state-metrics and a daily schedule.
 
 | Finding | Usual cause and what to do |
 |---|---|
-| `quality profile ...`, `metadata profile ...`, `new albums are monitored automatically` | the artist was added with other options: correct it under Edit, or accept the artist |
+| `quality profile ...`, `metadata profile ...`, `new albums ... instead of ...` | the artist was added with other options: correct it under Edit, or accept the artist |
 | `switched off, so its n wished albums are never searched` | Monitor "None" in the Add dialog switches the artist off: turn the bookmark of the artist on |
 | `last scan of ... was ...` | Plex refuses scans: look for errors of its message service (`plex.bz`) in its log. Or its periodic scan is off, as in a new installation: set `plex.preferences.ScheduledLibraryUpdatesEnabled` to `"1"` and `ScheduledLibraryUpdateInterval` to `"43200"` |
 | `not in Plex`, `n of m tracks in Plex` | the scan request of an import was lost, so scan the library in Plex; or files are gone from the disk, see `files vanished` |
 | `in Plex but not in Lidarr`, `files in [...]` | a folder Lidarr does not manage, or an album in two folders: rename the files in Lidarr, or remove the folder |
 | `split into ...`, `one Plex album together with ...`, `under ... instead of ...` | Plex grouped differently: check the tags with Preview Retag in Lidarr, then Refresh Metadata in Plex; accept the folder of a case that stays |
-| `the files differ from Lidarr's tags in ...`, `tagged with release ...` | the files were not tagged at import: Preview Retag for the album |
+| `the files differ from Lidarr's tags in ...` | the files were not tagged at import: Preview Retag for the album |
+| `tagged with release ...` | the files name another edition of the album: Preview Retag. When it shows nothing, the editions differ only in their id, which Lidarr never writes alone. Nothing is broken, and the finding ends 48 hours after the import. An `accept` entry for the folder would hide every later fault of the album: remove it after those two days |
 | `Lidarr has no usable cover file` | Refresh & Scan for the artist, then Preview Retag |
 | `Lidarr knows no track for ...` | a leftover or an edition Lidarr does not know: Manual Import from this folder, or delete it |
 | `wishes vanished: ...` | you removed them, or Lidarr dropped an artist its metadata server did not find: restore the named copy. `(now part of ...)`: MusicBrainz merged two entries, which costs the wish; restoring makes it again |
@@ -976,10 +995,13 @@ kube-state-metrics and a daily schedule.
 
 **Wish list.** Wishes are made in Lidarr's page. Every `apply` writes them to a dated file with MusicBrainz ids and names
 only and keeps 90. To put lost wishes back, run the mode `restore` with the name of a copy as second argument
-(`args = ["restore", "wishes-2027-01-31T113002Z.json"]`). It adds the artists and albums that are missing, switches the
-wishes of that copy on again, and names each change; files, and editions of albums with files, stay as they are. It follows
-entries that MusicBrainz has merged. Those it no longer has are named and skipped, and the run ends as failed. An
-interrupted restore is simply started again; for many artists set `.spec.activeDeadlineSeconds` of the Job to 7200 as well.
+(`args = ["restore", "wishes-2027-01-31T113002Z.json"]`). Take the copy that the finding names: every later run has saved only
+what was left. The restore waits until Lidarr has finished reading its files, adds the artists and albums that are missing,
+switches the wishes and artists of the copy on again, with their profiles, and sets the option for new albums as in the copy. That
+undoes what you have switched off since; the log names each change. Files, and editions of albums with files, stay as they are.
+It follows entries
+that MusicBrainz has merged. Those it no longer has are named and skipped, and the run ends as failed. An interrupted restore is
+simply started again; for many artists set `.spec.activeDeadlineSeconds` of the Job to 7200 as well.
 
 ### Adding music
 
@@ -990,10 +1012,13 @@ interrupted restore is simply started again; for many artists set `.spec.activeD
 - **A live album, compilation or EP** is not in the artist's list with the default metadata profile: once the artist is in the
   library, Add New, search for `lidarr:<MusicBrainz release group id>`. Added together with a new artist, the wish is lost.
   Do not save its Edit dialog before it has files: Lidarr then forgets that you added it and deletes it at the next refresh.
-- **Purchases and rips:** Wanted, Manual Import, choose the folder, mode Copy. The original is not touched.
+- **Purchases and rips:** Wanted, Manual Import, choose the folder of the album, mode "Hardlink/Copy Files". The original is not
+  touched. For an album without files switch "Combine with existing files" to "Replace Existing Files": only then does Lidarr
+  always tell Plex. To add tracks to an album stay on "Combine", because "Replace" moves all its files to the trash; if they do
+  not appear in Plex, scan the library there.
 - **Names without a format** ("Artist - Album (2024)") are never taken automatically: pick them under Interactive Search. The
   same goes for an album whose own title contains a word that a release profile blocks.
-- **An album in Lidarr's trash** comes back with Manual Import from `/recycle`.
+- **An album in Lidarr's trash** comes back the same way from `/recycle`.
 
 ### Upgrading Lidarr, Prowlarr or Plex
 
@@ -1008,7 +1033,8 @@ interrupted restore is simply started again; for many artists set `.spec.activeD
 Lidarr gets all artist and album data from one server of the Servarr project. When it fails for longer, a server you run
 yourself can take its place: open its image hosts with `lidarr.networkPolicy.egressFQDNs` and set
 `arrSync.apps.lidarr.config.metadataprovider.metadataSource` to its address. An empty value goes back. The server must run
-in the namespace of the release, or answer on port 443 under a host name in `egressFQDNs`. Its cover addresses must end in
+in the namespace of the release, with its label `app` in `lidarr.networkPolicy.egressApps`, or answer on port 443 under a host
+name in `egressFQDNs`. Its cover addresses must end in
 `.jpg` or `.png`: Lidarr embeds any other cover in a form that no player shows. `tests/arr_sync/contract/metadata_server.py`
 rehearses the way there and back in the lab of the contract test.
 
@@ -1322,8 +1348,9 @@ gateway, `bookorbit.ingress.hostname`, and its own `bookorbit.ingress.sectionNam
 needs a listener with a certificate: BookOrbit is set up for `https://<hostname>`.
 
 `gateway.restricted.proxyCIDRs` lists the addresses the gateway's proxy connects from, for
-example the pod CIDRs. Bindery and BookOrbit then read a visitor's address from the proxy's
-`X-Forwarded-For` header, for their logs and their limits on sign-ins. Without it, Bindery
+example the pod CIDRs. Bindery, BookOrbit and the \*arr apps that have `auth.existingSecret`
+then read a visitor's address from the proxy's `X-Forwarded-For` header, for their logs and
+their limits on sign-ins, and the \*arr apps redirect to `https://`. Without it, Bindery
 counts all visitors as one, so five wrong passwords stop everybody's sign-ins for 15 minutes,
 and BookOrbit believes that header from any private address. With a pod CIDR, every pod of the
 cluster can still invent an address and get around these limits; list only the proxies

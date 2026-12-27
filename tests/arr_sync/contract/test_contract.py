@@ -104,8 +104,10 @@ class Contract(unittest.TestCase):
                                   "--secrets-root", str(SECRETS)])
         text = output.getvalue()
         self.assertEqual(code, expect, text)
-        for secret in SECRETS.glob("my-*/*"):
-            self.assertNotIn(secret.read_text(), text)
+        secrets = [secret.read_text() for secret in SECRETS.glob("my-*/*")]
+        self.assertGreaterEqual(len(secrets), 5)
+        for secret in secrets:
+            self.assertNotIn(secret, text)
         return text
 
     def settled(self, *args, desired=None, expect=0, tries=16):
@@ -243,6 +245,10 @@ class Contract(unittest.TestCase):
         for path in ("", "initialize.json", "settings", "api/v1/system/status", "signalr/messages/negotiate"):
             status, headers, _ = outside.request("GET", path)
             self.assertTrue(status in (401, 405) or (status == 302 and "/login" in headers["Location"]), (path, status))
+        # A gateway that ends TLS says so in a header, and the way to the login page must stay encrypted.
+        for scheme in ("http", "https"):
+            headers = outside.request("GET", "", headers={"X-Forwarded-Proto": scheme})[1]
+            self.assertTrue(headers["Location"].startswith(f"{scheme}://"), headers["Location"])
         wrong = arr_sync.Api("lidarr", self.desired["lidarr"]["url"], {"X-Api-Key": "0" * 32})
         self.assertEqual(wrong.request("GET", "api/v1/system/status")[0], 401)
         self.assertFalse(self.lidarr._login_works({"username": "admin", "password": "wrong"}))
@@ -315,7 +321,7 @@ class Contract(unittest.TestCase):
         api.call("PUT", f"artist/{artist['id']}", {**artist, "qualityProfileId": lossy, "monitorNewItems": "all"})
         text = self.sync("plan", expect=arr_sync.EXIT_FINDINGS)
         self.assertIn("FINDING Jeff Buckley: quality profile 'MP3 allowed (exception)'", text)
-        self.assertIn("FINDING Jeff Buckley: new albums are monitored automatically (all)", text)
+        self.assertIn("FINDING Jeff Buckley: new albums 'all' instead of 'none'", text)
         accepted = self.changed(accept=[{"artist": "Jeff Buckley", "reason": "exception until FLAC exists"}])
         self.assertIn("ACCEPTED Jeff Buckley: quality profile", self.sync("plan", desired=accepted))
         api.call("PUT", f"artist/{artist['id']}", artist)
@@ -455,7 +461,7 @@ class Contract(unittest.TestCase):
 
         text = self.sync("restore", copy)
         self.assertIn("RESTORE artist The La’s", text)
-        self.assertIn("restore: 0 entries refused", text)
+        self.assertRegex(text, r"restore: 0 entries refused, Lidarr has (\d+) of \1 artists and (\d+) of \2 wishes")
         found = arr_sync.read_library(self.lidarr)
         names = {artist.name: artist for artist in found}
         self.assertEqual(names["The La’s"].quality_profile, "MP3 allowed (exception)")
@@ -463,6 +469,13 @@ class Contract(unittest.TestCase):
         back = {album.title: album for album in names["Jeff Buckley"].albums if album.monitored}
         self.assertEqual(set(back), {GRACE, live["title"]})
         self.assertEqual((back[live["title"]].release, back[live["title"]].any_release_ok), (edition, False))
+
+        # Lidarr's own import of a filled library adds its artists switched off.
+        api.call("PUT", f"artist/{buckley['id']}", {**api.get(f"artist/{buckley['id']}"), "monitored": False})
+        self.assertIn("RESTORE artist Jeff Buckley: monitored\n", self.sync("restore", copy) + "\n")
+        again = next(artist for artist in arr_sync.read_library(self.lidarr) if artist.name == "Jeff Buckley")
+        self.assertTrue(again.monitored)
+        self.assertEqual({album.title for album in again.albums if album.monitored}, set(back))
         # A refresh deletes albums that the metadata profile does not list, unless they are marked as added by hand.
         self.lidarr.run_command("RefreshArtist", 120, artistIds=[buckley["id"]], isNewArtist=False)
         arr_sync.wait_for_refresh(self.lidarr)

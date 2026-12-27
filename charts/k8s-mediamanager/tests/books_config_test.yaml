@@ -921,17 +921,19 @@ tests:
       - notMatchRegex:
           path: spec.groups[0].rules[*].expr
           pattern: '(bindery|kube)_[a-z_]+[^a-z_{]'
-  - it: repeats only the alert about the daily runs daily
+  - it: gives only the alert about the daily runs the labels of your routing
     template: templates/books-config/prometheusrule.yaml
+    set:
+      global.prometheusRule.dailyAlertLabels: {repeat: daily}
     asserts:
       - equal:
           path: spec.groups[0].rules[*].labels.severity
           value: warning
       - equal:
-          path: spec.groups[0].rules[3].labels.cadence
+          path: spec.groups[0].rules[3].labels.repeat
           value: daily
       - notExists:
-          path: spec.groups[0].rules[0:3].labels.cadence
+          path: spec.groups[0].rules[0:3].labels.repeat
   - it: adds the declared labels to the rule
     template: templates/books-config/prometheusrule.yaml
     set:

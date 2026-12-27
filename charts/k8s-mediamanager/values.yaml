@@ -33,6 +33,8 @@ global:
   prometheusRule:
     enabled: false
     labels: {}
+    # More labels for the alerts about daily jobs, e.g. for a route that repeats them once a day.
+    dailyAlertLabels: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Service account
@@ -83,9 +85,10 @@ gateway:
     hostname: "k8s-mediamanager.k8s.test"
     # Gateway listener to attach to; empty attaches to every listener whose hostname matches.
     sectionName: ""
-    # Where the gateway's proxy connects from: Bindery and BookOrbit take the client address from its X-Forwarded-For
-    # header, for their login limits and logs. WARNING: with a pod CIDR every pod of the cluster can invent addresses
-    # and so get around the limits; the addresses of the proxies alone are tighter, if they stay the same.
+    # Where the gateway's proxy connects from: Bindery, BookOrbit and the *arr apps with auth.existingSecret take the
+    # client address from its X-Forwarded-For header, for their login limits and logs. WARNING: with a pod CIDR every
+    # pod of the cluster can invent addresses and so get around the limits; the addresses of the proxies alone are
+    # tighter, if they stay the same.
     proxyCIDRs: []
   # Public gateway for externally-accessible services (Plex)
   public:
@@ -511,9 +514,13 @@ lidarr:
       memory: "4Gi"
 
   nodeSelector: {}
-  # Additional hosts Lidarr may reach on 443, for example the image hosts of another metadata server.
   networkPolicy:
+    # Additional hosts Lidarr may reach on 443, for example the image hosts of another metadata server.
     egressFQDNs: []
+    # Pods of the namespace, by their label `app`, that Lidarr may reach (a metadata server you run yourself) and that
+    # may reach Lidarr (a dashboard or request app). The apps of this chart that belong to Lidarr are allowed anyway.
+    egressApps: []
+    ingressApps: []
   extraEnv: []
   extraVolumes: []
   extraVolumeMounts: []

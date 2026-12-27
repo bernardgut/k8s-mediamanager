@@ -76,7 +76,9 @@ spec:
           for: 1h
           labels:
             severity: warning
-            cadence: daily
+            {{- with .Values.global.prometheusRule.dailyAlertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
           annotations:
             summary: '{{`{{ $labels.cronjob }}`}}: no successful run for two days'
             description: 'The declared settings are no longer enforced in the app. Without its daily run, Bindery does not clear refused downloads, and BookOrbit does not write what it looked up into the files of new books. The log of the last run names the step that fails.'

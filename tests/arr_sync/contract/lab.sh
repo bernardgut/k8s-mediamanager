@@ -32,7 +32,8 @@ secrets() {
     [[ -s $SECRETS/my-plex/token ]] || openssl rand -hex 10 | tr -d '\n' >"$SECRETS/my-plex/token"
     { printf 'LIDARR__AUTH__APIKEY=%s\n' "$(<"$SECRETS/my-lidarr/api_key")"
       printf '%s\n' LIDARR__AUTH__METHOD=Forms LIDARR__AUTH__REQUIRED=Enabled LIDARR__SERVER__URLBASE=/lidarr \
-        LIDARR__SERVER__PORT=8686 LIDARR__APP__INSTANCENAME=Lidarr LIDARR__LOG__LEVEL=info \
+        LIDARR__SERVER__PORT=8686 LIDARR__SERVER__TRUSTEDNETWORKS="$SUBNET" LIDARR__APP__INSTANCENAME=Lidarr \
+        LIDARR__LOG__LEVEL=info \
         LIDARR__LOG__ANALYTICSENABLED=false DOTNET_gcServer=0 DOTNET_GCConserveMemory=9 \
         DOTNET_GCHeapHardLimit=0x40000000 DOTNET_PROCESSOR_COUNT=1; } >"$SECRETS/lidarr.env"
     { printf 'PROWLARR__AUTH__APIKEY=%s\n' "$(<"$SECRETS/my-prowlarr/api_key")"
