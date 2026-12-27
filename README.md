@@ -20,9 +20,9 @@ Allows you to create a fully working and complete media manager on #kubernetes, 
     ```
     securityContext:
         runAsNonRoot: true
-        runAsUser: {{ .Values.general.puid }}
-        runAsGroup: {{ .Values.general.pgid }}
-        fsGroup: {{ .Values.general.pgid }}
+        runAsUser: {{ .Values.global.puid }}
+        runAsGroup: {{ .Values.global.pgid }}
+        fsGroup: {{ .Values.global.pgid }}
         seccompProfile:
           type: RuntimeDefault
     ```
@@ -39,7 +39,7 @@ Allows you to create a fully working and complete media manager on #kubernetes, 
 - All pods runnning dedicated serviceAccount (no access to the k8s API from pods)
 - Metrics endpoints and monitoring enabled by default for all apps
 
-The goal of this project is to support [semantically versioned](https://semver.org/), [rootless](https://rootlesscontaine.rs/), and [multiple architecture](https://www.docker.com/blog/multi-arch-build-and-images-the-simple-way/) containers for various applications. Container images used by the chart are from [oneDrop](https://github.com/onedr0p/containers). If you have questions regarding the images, ask there.
+The goal of this project is to support [semantically versioned](https://semver.org/), [rootless](https://rootlesscontaine.rs/), and [multiple architecture](https://www.docker.com/blog/multi-arch-build-and-images-the-simple-way/) containers for various applications. Most container images come from [home-operations](https://github.com/home-operations/containers), the others from the projects themselves. If you have questions regarding an image, ask there.
 
 Currently based on:
 
@@ -107,88 +107,60 @@ To uninstall the chart:
 
 To upgrade all components of the chart simply run `helm repo update` and run the installation command again.
 
-A sample minimum `values.yaml` for a prod deployment with SSL, and proper config segmentation is provided below :
+A minimal `values.yaml`. It needs two Gateways of the [Gateway API](https://gateway-api.sigs.k8s.io/) that exist already and end
+TLS, one for your own network and one for the internet:
 
-```
-general:
-  ingress_host: services.example.com
-  plex_ingress_host: plex.example.com
-  sharedStorage:
-    size: 5Gi
-    storageClassName: "nfs"
-    persistentVolumeClaim:
-      claimName: "my-media-library" 
+```yaml
+global:
+  timezone: Europe/Paris
 
+# One ReadWriteMany volume for all libraries and downloads. The chart creates the claim; to use one of yours, give its
+# name in existingClaim instead of size and class.
+sharedStorage:
+  existingClaim: ""
+  storageClassName: nfs
+  size: 5Ti
+
+gateway:
+  restricted:                        # the *arr apps and qBittorrent
+    enabled: true
+    name: internal-gateway
+    namespace: gateways
+    hostname: services.example.com
+  public:                            # Plex
+    enabled: true
+    name: external-gateway
+    namespace: gateways
+    hostname: plex.example.com
+
+# Volumes for the settings of the apps: any ReadWriteOnce storage class, or leave it out for the default class.
 plex:
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls: 
-      enabled: true
+  claim: claim-xxxxxxxxxxxxxxxxxxxx  # from https://plex.tv/claim, valid for four minutes
+  persistence: {storageClassName: standard}
 
-  volume:
-    storageClassName: "standard" # Used for config, put whatever ReadWriteOnce SC you have here
-
+# One key per app, each made with: openssl rand -hex 16
 prowlarr:
-  apiKey: "CHANGEME-generate-a-random-32char-hex-key" # Change this prior to deploying
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls:
-      enabled: true
-  volume:
-    storageClassName: "standard" # Used for config, put whatever ReadWriteOnce SC you have here
-
-radarr:
-  apiKey: "CHANGEME-generate-a-random-32char-hex-key" # Change this prior to deploying
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls:
-      enabled: true
-  volume:
-    storageClassName: "standard" # Used for config put whatever ReadWriteOnce SC you have here
-
+  apiKey: "CHANGEME-generate-a-random-32char-hex-key"
+  persistence: {storageClassName: standard}
 sonarr:
-  apiKey: "CHANGEME-generate-a-random-32char-hex-key" # Change this prior to deploying
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls:
-      enabled: true
-  volume:
-    storageClassName: "standard" # Used for config put whatever ReadWriteOnce SC you have here
-
+  apiKey: "CHANGEME-generate-a-random-32char-hex-key"
+  persistence: {storageClassName: standard}
+radarr:
+  apiKey: "CHANGEME-generate-a-random-32char-hex-key"
+  persistence: {storageClassName: standard}
 lidarr:
-  apiKey: "CHANGEME-generate-a-random-32char-hex-key" # Change this prior to deploying
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls:
-      enabled: true
-  volume:
-    storageClassName: "standard" # Used for config put whatever ReadWriteOnce SC you have here
+  apiKey: "CHANGEME-generate-a-random-32char-hex-key"
+  persistence: {storageClassName: standard}
 
-transmission:
-  ingress:
-    annotations:
-      ingress.cilium.io/loadbalancer-mode: shared
-      kubernetes.io/tls-acme: "true"
-    tls:
-      enabled: true
+qbittorrent:
+  persistence: {storageClassName: standard}
   config:
-    auth:
-      enabled: true
-      username: "admin"
-      password: "admin12345"
-  volume:
-    storageClassName: "standard" # Used for config put whatever ReadWriteOnce SC you have here
+    auth: {username: admin, password: CHANGEME}
 ```
+
+Keys and passwords can come from Secrets instead: see
+"[Lidarr: key and login from a Secret](#lidarr-key-and-login-from-a-secret)", which holds for all \*arr apps, and
+"[qBittorrent: managed configuration](#qbittorrent-managed-configuration)".
 
 See the chart [values.yaml](charts/k8s-mediamanager/values.yaml) for more details on available parameters.
 
@@ -197,29 +169,26 @@ If you already have pre-existing volumes you can patch them using the `helm-adop
 
 ## Usage
 
-Upon deploying the chart with the command above the following endpoints will become available externally:
+With these values the apps answer at:
 
-```
-<general.ingress_host>:443/<service> # Services UIs: where service=[lidarr,radarr,sonarr,prowlarr,tautulli,transmission]
-<general.plex_ingress_host>:443/     # Plex UI
-<TRANSMISSION_LOADBALANCER_IP>:<transmission.container.port.peer> # transmission peer protocol endpoint
-```
+| Address | App |
+|---|---|
+| `https://services.example.com/sonarr`, `/radarr`, `/lidarr`, `/prowlarr` | the \*arr apps |
+| `https://services.example.com/` | qBittorrent |
+| `https://plex.example.com/` | Plex |
 
-Where `general.ingress_host`, `general.plex_ingress_host`, `transmission.container.port.peer` are defined in your `values.yaml, 
-and `TRANSMISSION_LOADBALANCER_IP` is the public IP assined by your loadbalancer to the transmission loadbalancer service. 
-Assuming you left the default values above, You can get it by running `kubectl get svc -n <namespace> kmm- transmission-peer` and watch for the `EXTERNAL_IP` field.
+Other torrent clients reach qBittorrent through a Service of type `LoadBalancer`. Its address, for a port forwarding in your
+router, is the `EXTERNAL-IP` of `kubectl get service -n <namespace> kmm-k8s-mediamanager-torrent`. Without it qBittorrent only
+connects outwards; `qbittorrent.service.peer.enabled: false` leaves the Service out.
 
 ## Changing the configuration of services
-**-arr services are configured to setup authentication upon first start. It is strongly recommended to connect to your -arr services
-and setup authentication.**
 
-All services start with a default configuration set from the chart. Transmission allows to update the configuration from the chart directly (stateless), while
--arr aps are stateful and require you to drop into a shell and edit the config manually. You can do so by running 
-```
-kubecetl exec -it deployment/<*-arr> k8s-mediamanager -- sh
-```
+**Sonarr, Radarr, Prowlarr and Lidarr start without a login. Open each of them once and set one,** or take the key and the login page
+from a Secret: "[Lidarr: key and login from a Secret](#lidarr-key-and-login-from-a-secret)", which holds for all four.
 
-you can then edit the config files in `/config` of each container. In the future, we might update the chart to make configuration management of -arr apps easier
+Their other settings are made on their own pages and live in their config volumes. The chart keeps these as code:
+[qBittorrent](#qbittorrent-managed-configuration), [Cleanuparr](#cleanuparr-settings-as-code),
+[Bindery and BookOrbit](#books-settings-as-code), and Lidarr with the Plex music library through [arr-sync](#arr-sync).
 
 ## Plex: secure connections
 
@@ -1005,10 +974,15 @@ simply started again; for many artists set `.spec.activeDeadlineSeconds` of the 
 
 ### Adding music
 
-- **An artist:** Add New, Monitor "None", Monitor New Albums "None", the profiles of the root folder. Wait until System, Tasks
-  shows nothing running for the artist: Lidarr applies "None" once more after its first scan and would switch new wishes off
-  again. "None" also switches the artist off, so turn its bookmark on, then those of the albums you want. `arr-sync` names
-  artists that have neither wishes nor files.
+- **An artist:** Add New, search for the name. In the dialog set Monitor to "None" and Monitor New Albums to "No New Albums". Both
+  start at "All Albums", which wishes for every studio album and which `arr-sync` reports. Keep the quality profile of the root
+  folder; a choice of metadata profile appears only when there are more than two. Wait until System, Tasks shows nothing
+  running for the artist: Lidarr applies "None" once more after its first scan and would switch new wishes off again. "None"
+  also switches the artist off, so turn its bookmark on, then those of the albums you want. `arr-sync` names artists that have
+  neither wishes nor files.
+- **What happens to a wish:** with `arrSync.search.enabled` the daily job searches a few wishes a day; "Search Album" on the page of
+  an album searches at once. Activity, Queue shows the download, and after the import the album appears in Plex by itself.
+  Wanted, Missing lists what nobody offers yet.
 - **A live album, compilation or EP** is not in the artist's list with the default metadata profile: once the artist is in the
   library, Add New, search for `lidarr:<MusicBrainz release group id>`. Added together with a new artist, the wish is lost.
   Do not save its Edit dialog before it has files: Lidarr then forgets that you added it and deletes it at the next refresh.
