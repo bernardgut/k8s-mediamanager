@@ -1,10 +1,11 @@
-"""Fakes of Bindery and BookOrbit for the tests of the books settings job (stdlib only).
+"""Fakes of Bindery and BookOrbit for the tests of the settings job and of the requests helper (stdlib only).
 
 Each one keeps state like the real app, refuses what the real app refuses and records every request it gets.
 """
 import collections
 import copy
 import dataclasses
+import datetime
 import hashlib
 import http.server
 import json
@@ -13,6 +14,7 @@ import socket
 import socketserver
 import threading
 import traceback
+import unicodedata
 import urllib.parse
 
 STAMP = "2001-01-01T00:00:00Z"
@@ -77,6 +79,9 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         """Answer one request with what the fake returns."""
         raw = self.rfile.read(int(self.headers.get("Content-Length") or 0))
         reply = self.server.app.dispatch(self.command, self.path, dict(self.headers.items()), raw)
+        if reply is None:
+            self.close_connection = True
+            return
         try:
             if isinstance(reply.body, Stream):
                 self._stream(reply)
@@ -201,6 +206,8 @@ class FakeApp:
             return self._answer(call)
         except Reply as reply:
             return reply
+        except ConnectionAbortedError:
+            return None
         except Exception:  # pylint: disable=broad-except
             self.crashes.append(f"{call.line}\n{traceback.format_exc()}")
             return Reply(500, {})
@@ -256,6 +263,23 @@ def _strings(node):
             yield from _strings(value)
 
 
+def _words(value):
+    """Return the words of a text in small letters without accents, the way both apps search."""
+    plain = unicodedata.normalize("NFKD", value.lower().replace("&", " and ").replace("'", ""))
+    return re.findall(r"[^\W_]+", "".join(char for char in plain if not unicodedata.combining(char)))
+
+
+def _plain(value):
+    """Return a text in small letters without accents but with its signs, the way BookOrbit's filter compares."""
+    plain = unicodedata.normalize("NFKD", value.lower())
+    return "".join(char for char in plain if not unicodedata.combining(char))
+
+
+def _identity(title):
+    """Return what makes two titles one book for Bindery, which looks past a note in brackets at the end."""
+    return _words(re.sub(r"\s*\([^()]*\)$", "", title))
+
+
 def _next_id(rows):
     """Return the id a database would give the next row."""
     return max((row["id"] for row in rows), default=0) + 1
@@ -294,8 +318,10 @@ SETTINGS = {
     "import.ebook.content_check": _setting("enum", "warn", values=["off", "warn", "block"]),
     "import.mode": _setting("enum", "auto", values=["auto", "move", "copy", "hardlink", "external"]),
     "library.lastScan": _setting("string", "", state="internal"),
+    "author.monitor_on_book_add": _setting("bool", "false"),
     "metadata.enrichers_disabled": _setting("string", ""),
     "metadata.primary_provider": _setting("enum", "openlibrary", values=["openlibrary", "dnb", "hardcover"]),
+    "requests.max_pending_per_user": _setting("int", "25", min="1", max="10000"),
     "search.interval": _setting("duration", "12h", restart=True, min="1h", max="168h"),
     "stall.timeout_minutes": _setting("int", "120", min="1", max="43200"),
     "telemetry.enabled": _setting("bool", "true"),
@@ -319,12 +345,18 @@ INDEXER_LIMITS = {"seedRatio": 0.0, "seedTimeMinutes": 0, "inactiveSeedTimeMinut
 class FakeBindery(FakeApp):
     """Bindery below its URL base, together with the qBittorrent and the Prowlarr it talks to."""
 
-    VERSION = "1.57.0"
+    VERSION = "1.58.0"
     CONTROLS = (*FakeApp.CONTROLS, "clock")
     PREFIX = "/bindery/api/v1"
     PUBLIC = ("/health", "/health/ready", "/auth/status", "/auth/login", "/auth/logout", "/auth/setup")
+    # All that a requester may call, and the part of it that counts for the rate limit.
+    REQUESTER = re.compile(r"GET /(auth/csrf|auth/config|search/book|book/lookup|requests|requests/library)"
+                           r"|POST /requests|DELETE /requests/\d+")
+    LIMITED = ("GET /search/book", "GET /book/lookup", "POST /requests")
+    # The metadata site behind each kind of id.
+    SITES = {"OL": "openlibrary", "hc:": "hardcover", "gb:": "googlebooks"}
 
-    def __init__(self, qbt_login, prowlarr_key):
+    def __init__(self, qbt_login="", prowlarr_key=""):
         """Start an empty instance; the arguments are what qBittorrent and Prowlarr accept."""
         super().__init__()
         self.version = "v" + self.VERSION
@@ -367,10 +399,29 @@ class FakeBindery(FakeApp):
         self.prowlarr_key = prowlarr_key
         self.prowlarr_silent = 0  # how many more times Prowlarr does not answer yet
         self.prowlarr_offers = {7: "LabIndexer", 8: "Second Indexer"}
+        self.approves = {}  # user name -> whether its requests are approved by themselves
+        self.known_books = []  # what the metadata sites know
+        self.silent_sites = {}  # site -> the reason why it does not answer
+        self.library = []
+        self.requests = []
+        self.held = set()  # ids whose requests wait for an administrator
+        self.tokens = None  # calls the rate limit still admits at once; None: any number
+        self.hangs = set()  # ids for which Bindery takes the request and never answers
+        self.now = STAMP  # when the next request is made
 
     def claim(self, username, password, role="admin"):
         """Create an account the way an earlier run or a person did."""
         self.users[username], self.roles[username] = password, role
+
+    def know(self, number, title, author, *isbns):
+        """Let a metadata site know a book."""
+        self.known_books.append({"foreignBookId": number, "title": title, "author": author, "isbns": list(isbns)})
+
+    def own(self, title, author, *formats, ids=(), wanted=("ebook",)):
+        """Put a book into the library, with the formats that are on disk and those Bindery looks for."""
+        self.library.append({"id": _next_id(self.library), "title": title, "authorName": author, "ids": list(ids),
+                             "wanted": set(wanted), "formats": set(formats), "excluded": False})
+        return self.library[-1]
 
     def lock(self, _username):
         """Fail so many logins that the app refuses every further one for a while."""
@@ -381,13 +432,31 @@ class FakeBindery(FakeApp):
         return Reply(status, {"error": text, **more})
 
     def authorize(self, call):
-        """Admit the API key everywhere and a session cookie for reading only."""
+        """Admit the API key everywhere, and a session cookie as far as its account may go."""
         if call.path in self.PUBLIC or call.headers.get("x-api-key") == self.api_key:
             return
-        if self._session(call) not in self.sessions:
+        session = self._session(call)
+        if session not in self.sessions:
             raise self.error(401, "unauthorized")
+        if self.roles.get(self.sessions[session]) == "requester":
+            if not self.REQUESTER.fullmatch(call.line):
+                raise self.error(403, "not available to requesters")
+            if self.tokens is not None and call.line in self.LIMITED:
+                if not self.tokens:
+                    self.tokens = 1
+                    reply = self.error(429, "too many requests, try again shortly")
+                    raise Reply(429, reply.body, {"Retry-After": "3"})
+                self.tokens -= 1
         if call.method != "GET":
-            raise self.error(403, "forbidden")
+            if call.headers.get("x-requested-with") != "bindery-ui":
+                raise self.error(403, "forbidden")
+            if call.headers.get("x-csrf-token") != self._form_token(session):
+                raise self.error(403, "invalid or missing CSRF token")
+
+    @staticmethod
+    def _form_token(session):
+        """Return the token that every write of a session has to carry."""
+        return hashlib.sha256(f"form {session}".encode()).hexdigest()
 
     @staticmethod
     def _session(call):
@@ -466,10 +535,56 @@ class FakeBindery(FakeApp):
         self.mode = call.body["mode"]
         return {"mode": self.mode}
 
+    @route("GET /auth/csrf")
+    def _csrf(self, call):
+        self.issued.add(self._form_token(self._session(call)))
+        return {"csrfToken": self._form_token(self._session(call))}
+
+    def _user_row(self, name):
+        """Return one row of GET /auth/users."""
+        return {"id": list(self.users).index(name) + 1, "username": name, "role": self.roles.get(name, "admin"),
+                "createdAt": STAMP, "autoApproveRequests": self.approves.get(name),
+                "autoApproveEffective": bool(self.approves.get(name))}
+
+    def _user_name(self, number):
+        """Return the name of the account with an id."""
+        if not 1 <= number <= len(self.users):
+            raise self.error(404, "No user with that id.")
+        return list(self.users)[number - 1]
+
     @route("GET /auth/users")
     def _users(self, _call):
-        return [{"id": number, "username": name, "role": self.roles.get(name, "admin"), "createdAt": STAMP}
-                for number, name in enumerate(self.users, 1)]
+        return [self._user_row(name) for name in self.users]
+
+    @route("POST /auth/users")
+    def _add_user(self, call):
+        if call.body["username"] in self.users:
+            raise self.error(500, "internal server error")
+        if len(call.body["password"].encode("utf-8")) < 8:
+            raise self.error(400, "password must be at least 8 characters")
+        role = call.body.get("role")
+        self.claim(call.body["username"], call.body["password"],
+                   role if role in ("admin", "user", "requester") else "user")
+        return Reply(201, self._user_row(call.body["username"]))
+
+    @route(r"PUT /auth/users/(\d+)/role")
+    def _put_role(self, call, number):
+        self.roles[self._user_name(number)] = call.body["role"]
+        return {"ok": True}
+
+    @route(r"PUT /auth/users/(\d+)/auto-approve")
+    def _put_auto_approve(self, call, number):
+        if set(call.body) != {"enabled"} or call.body["enabled"] not in (True, False, None):
+            raise self.error(400, "enabled must be true, false or null")
+        self.approves[self._user_name(number)] = call.body["enabled"]
+        return {"ok": True}
+
+    @route(r"PUT /auth/users/(\d+)/reset-password")
+    def _reset_password(self, call, number):
+        name = self._user_name(number)
+        self.users[name] = call.body["password"]
+        self.sessions = {session: user for session, user in self.sessions.items() if user != name}
+        return {"ok": True}
 
     def _store(self, rows, row):
         """Append a new row, behind the one another run has just made; the app accepts two of one name."""
@@ -840,6 +955,122 @@ class FakeBindery(FakeApp):
         self.queue.remove(self.find(self.queue, number))
         return Reply(204)
 
+    # -- books and requests, as a requester sees them
+    def _site(self, book):
+        """Return the site a known book comes from."""
+        return next(site for start, site in self.SITES.items() if book["foreignBookId"].startswith(start))
+
+    def _answering(self):
+        """Return the known books of the sites that answer."""
+        return [book for book in self.known_books if self._site(book) not in self.silent_sites]
+
+    def _shelved(self, number):
+        """Return the book of the library that has an id of a site, or None."""
+        return next((row for row in self.library if number in row["ids"]), None)
+
+    def _hit(self, book):
+        """Return a known book the way a search shows it to a requester."""
+        row = {"id": 0, "foreignBookId": book["foreignBookId"], "title": book["title"], "releaseDate": None,
+               "language": "", "mediaType": "", "isbns": book["isbns"]}
+        if book["author"]:
+            row["author"] = {"id": 0, "authorName": book["author"]}
+        shelved = self._shelved(book["foreignBookId"])
+        if shelved:
+            missing = {"ebook", "audiobook"} - shelved["wanted"] - shelved["formats"]
+            row.update({"requestableFormats": sorted(missing)} if missing else {"libraryBookId": shelved["id"]})
+        return row
+
+    @route("GET /search/book")
+    def _search(self, call):
+        term = call.query["term"]
+        if term.startswith("key:/works/"):
+            found = [book for book in self._answering() if term == f"key:/works/{book['foreignBookId']}"]
+        else:
+            words = _words(term)
+            shares = [(len(set(words) & set(_words(f"{book['title']} {book['author']}"))) / len(words), book)
+                      for book in self._answering()]
+            found = [book for share, book in sorted(shares, key=lambda pair: -pair[0]) if share >= 0.4]
+        if call.query.get("withOutcome") != "1":
+            return [self._hit(book) for book in found]
+        return {"results": [self._hit(book) for book in found] or None, "providers": {
+            "answered": [site for site in self.SITES.values() if site not in self.silent_sites],
+            "failed": list(self.silent_sites) or None, "failedReasons": self.silent_sites or None, "skipped": None}}
+
+    @route("GET /book/lookup")
+    def _lookup(self, call):
+        if "openlibrary" in self.silent_sites:
+            raise self.error(503, "The primary metadata provider (openlibrary) did not answer, so no record from "
+                                  "another provider was used. Please try again once it responds.")
+        for book in self._answering():
+            if call.query["isbn"] in book["isbns"]:
+                return self._hit(book)
+        raise self.error(404, f"No book found for ISBN {call.query['isbn']}. Check the number, or try searching by "
+                              "title instead.")
+
+    @route("GET /requests/library")
+    def _list_library(self, call):
+        words = _words(call.query.get("search", ""))
+        rows = [{"id": row["id"], "title": row["title"], "authorName": row["authorName"], "status": "wanted",
+                 "formats": sorted(row["formats"])} for row in self.library if not row["excluded"] and
+                all(word in " ".join(_words(f"{row['title']} {row['authorName']}")) for word in words)]
+        return {"items": rows, "total": len(rows), "limit": 200, "offset": 0}
+
+    @route("GET /requests")
+    def _list_requests(self, call):
+        owner = self.sessions[self._session(call)]
+        rows = [{key: value for key, value in row.items() if key != "owner"} for row in reversed(self.requests)
+                if row["owner"] == owner]
+        return {"items": rows, "total": len(rows), "limit": 200, "offset": 0}
+
+    @route(r"DELETE /requests/(\d+)")
+    def _withdraw(self, call, number):
+        owner = self.sessions[self._session(call)]
+        for row in self.requests:
+            if (row["id"], row["status"], row["owner"]) == (number, "pending", owner):
+                self.requests.remove(row)
+                return Reply(204)
+        raise self.error(404, "You have no pending request with that id.")
+
+    @route("POST /requests")
+    def _request(self, call):
+        owner, body = self.sessions[self._session(call)], call.body
+        if set(body) - {"kind", "foreignId", "mediaType", "language"} or body.get("kind") != "book":
+            raise self.error(400, "A request takes only kind, foreignId, mediaType and language.")
+        if body.get("mediaType") not in ("ebook", "audiobook", "both"):
+            raise self.error(400, "mediaType must be ebook, audiobook, both or empty.")
+        if body.get("language", "fr") not in ("en", "fr", "de"):
+            raise self.error(400, "language must be a language code such as eng or fre, or empty.")
+        number = body["foreignId"]
+        formats = {"ebook", "audiobook"} if body["mediaType"] == "both" else {body["mediaType"]}
+        mine = next((row for row in self.requests if (row["owner"], row["foreignId"]) == (owner, number)), None)
+        if mine and mine["status"] == "pending":
+            raise self.error(409, "You have already requested this. It is waiting for an admin.")
+        if mine and mine["status"] == "declined":
+            raise self.error(409, "You requested this before and it was declined.")
+        shelved = self._shelved(number)
+        if shelved and formats <= shelved["wanted"] | shelved["formats"]:
+            raise self.error(409, "This book is already in the library.")
+        book = next((book for book in self._answering() if book["foreignBookId"] == number), None)
+        if book is None:
+            raise self.error(502, "Could not look this book up right now. Try again shortly.")
+        if mine is None:
+            mine = {"id": _next_id(self.requests), "kind": "book", "owner": owner, "foreignId": number}
+            self.requests.append(mine)
+        mine.update(mediaType=body["mediaType"], title=book["title"], authorName=book["author"], createdAt=self.now,
+                    status="pending", fulfilled=False, **({"language": body["language"]} if "language" in body else {}))
+        # The same title under another id of the same author is refused inside the approval.
+        twin = not shelved and any(_identity(row["title"]) == _identity(book["title"])
+                                   and row["authorName"] == book["author"] for row in self.library)
+        if self.approves.get(owner) and not twin and number not in self.held | self.hangs:
+            mine["status"] = "approved"
+            if shelved:
+                shelved["wanted"] |= formats
+            else:
+                self.own(book["title"], book["author"], ids=[number], wanted=formats)
+        if number in self.hangs:
+            raise ConnectionAbortedError
+        return Reply(201, {key: value for key, value in mine.items() if key != "owner"})
+
 
 # -- BookOrbit ---------------------------------------------------------------------------------------
 def _bool(value):
@@ -903,13 +1134,14 @@ RULES = {name: _shape({**RULE, "mergeStrategy": _choice(*STRATEGIES, "mergeExist
          for name in METADATA_FIELDS}
 OPTIONS = {"genres": _shape({"mode": _choice("merge", "firstProvider"), "blocklist": _each(_text()),
                              "maxCount": _maybe(_integer(1, 50))}, optional=("blocklist", "maxCount")),
-           "saveProviderIds": _bool, "providerIdMode": _choice("preferExisting", "existingOnly")}
+           "saveProviderIds": _bool, "providerIdMode": _choice("preferExisting", "existingOnly"),
+           "audiobookSourcesForEbooks": _bool}
 DEFAULT_RULES = {name: {"enabled": True, "providers": ["goodreads", "google", "amazon", "kobo", "openLibrary"],
                         "mergeStrategy": "mergeExisting" if name == "genres" else "overwriteIfProvided"}
                  for name in METADATA_FIELDS}
 DEFAULT_OPTIONS = {"genres": {"mode": "merge", "blocklist": [], "maxCount": None}, "saveProviderIds": True,
-                   "providerIdMode": "preferExisting"}
-PROVIDERS = {"google": {"enabled": False, "apiKey": ""},
+                   "providerIdMode": "preferExisting", "audiobookSourcesForEbooks": False}
+PROVIDERS = {"google": {"enabled": False, "apiKey": "", "coverSearchEnabled": False},
              "amazon": {"enabled": True, "domain": "amazon.com", "cookie": ""},
              "goodreads": {"enabled": True}, "hardcover": {"enabled": False, "apiKey": ""},
              "openLibrary": {"enabled": True}, "itunes": {"enabled": True, "coverResolution": "high"},
@@ -966,7 +1198,8 @@ ADD_ON = {"baseUrl": _text(1, 2048), "authorization": _maybe(_text(0, 4096)), "a
 MANAGED_SETTINGS = ("invitation_lifetime_minutes", "admin_starting_permissions", "book_dock_", "api_keys_", "ai.")
 PERMISSIONS = (
     "library_download", "library_upload", "library_edit_metadata", "library_delete_books", "library_merge_books",
-    "library_generate_read_aloud", "library_generate_story_guide", "book_dock_access", "book_request_access",
+    "library_generate_read_aloud", "library_generate_story_guide", "book_dock_access", "discover_external",
+    "book_request_access",
     "kobo_sync", "koreader_sync", "hardcover_sync", "readwise_sync", "storygraph_sync", "opds_access", "api_keys",
     "email_send", "manage_email", "manage_libraries", "manage_metadata_config", "manage_icons", "manage_app_settings",
     "manage_book_dock", "manage_book_requests", "book_request_auto_approve", "book_request_self_fulfill",
@@ -980,11 +1213,18 @@ PERMISSION_NEEDS = {"library_generate_read_aloud": "library_upload", "library_me
 class FakeBookOrbit(FakeApp):
     """BookOrbit with its folders, the metadata add-ons and the metadata sites it asks."""
 
-    VERSION = "3.13.0"
+    VERSION = "3.14.0"
     PREFIX = "/api/v1"
-    PUBLIC = ("/health", "/auth/setup-status", "/auth/setup", "/auth/login", "/auth/logout")
+    PUBLIC = ("/health", "/auth/setup-status", "/auth/setup", "/auth/login", "/auth/logout", "/auth/refresh",
+              "/auth/reset-password")
+    # What an account may call that is no administrator: everybody the first line, a moderator of requests all.
+    EVERYBODY = r"GET /libraries|POST /libraries/\d+/books|GET /books/\d+"
+    MODERATOR = EVERYBODY + r"|GET /admin/book-requests|POST /admin/book-requests/\d+/(approve|reject|fulfill)"
+    MEDIA = {"ebook": ("epub", "kepub", "mobi", "azw3", "azw", "fb2", "pdf", "djvu"),
+             "audiobook": ("m4b", "mp3", "m4a", "opus", "ogg", "flac")}
+    OPEN = ("pending", "approved")
 
-    def __init__(self, setup_token, hardcover_token):
+    def __init__(self, setup_token="", hardcover_token=""):
         """Start an empty instance; the arguments are what the app and Hardcover accept."""
         super().__init__()
         self.version = self.VERSION
@@ -1005,6 +1245,9 @@ class FakeBookOrbit(FakeApp):
         self.auto_fetch = {"enabled": False, "triggerOnImport": False, "conditions": {
             "scoreThreshold": {"enabled": True, "threshold": 60}, "neverFetched": {"enabled": True},
             "missingFields": {"enabled": True, "fields": ["description", "cover"]}}}
+        self.lookups = {"queued": 0, "processing": 0, "failed": 0, "latestFailureAt": None, "paused": False}
+        self.last_lookup = {}  # library id -> time of its last run
+        self.books_of = {}  # library id -> how many books a run takes
         self.add_ons = {}  # address -> the key the add-on calls itself
         self.add_on_silent = collections.Counter()  # address -> how often it does not answer yet
         self.add_on_rows = []
@@ -1020,10 +1263,39 @@ class FakeBookOrbit(FakeApp):
                               "unsortedKeepOriginal": False}
         self.docks = {}
         self.stream = Stream([{"bookId": 1, "success": True}, {"done": True, "processed": 1, "failed": 0}])
+        self.links = {}  # token of a link for a new password -> user name
+        self.expired = set()  # access tokens that are too old
+        self.automation = {"autoGrabEnabled": True, "autoGrabMinScore": 80, "autoSearchEnabled": True,
+                           "holdForNarrator": False,
+                           "destinations": {kind: {"libraryId": None, "folderId": None} for kind in self.MEDIA}}
+        self.books = []
+        self.requests = []
+        self.notices = []  # what the people behind the requests are told
 
-    def claim(self, username, password, superuser=True):
+    def claim(self, username, password, superuser=True, **more):
         """Create an account the way an earlier run or a person did."""
-        self.users[username] = {"password": password, "superuser": superuser, "failed": 0}
+        self.users[username] = {"id": len(self.users) + 1, "username": username, "name": username, "email": "",
+                                "password": password, "superuser": superuser, "failed": 0, "active": True,
+                                "permissions": [], "libraries": [], **more}
+
+    def shelve(self, library, title, authors, *formats, folder=None, age=0, status="present"):
+        """Put a book into a library, the way a scan finds it; without a folder it lies where Bindery would file it."""
+        if folder is None:
+            folder = f"/library/books/{authors[0]}/{title.replace(': ', ' - ')} (1999)"
+        self.books.append({"id": _next_id(self.books), "libraryId": library, "title": title, "authors": list(authors),
+                           "formats": list(formats), "folder": folder, "age": age, "status": status})
+        return self.books[-1]
+
+    def ask(self, title, *authors, kind="ebook", status="pending", **more):
+        """Make a request the way the page of the app does."""
+        self.requests.append({
+            "id": _next_id(self.requests), "userId": 9, "requesterUsername": "reader", "mediaKind": kind,
+            "status": status, "title": title, "subtitle": None, "authors": list(authors), "isbn10": None,
+            "isbn13": None, "language": None, "providerKey": None, "providerId": None, "metadataSources": [],
+            "preferredFormats": [], "note": None, "targetLibraryId": None, "decisionNote": None, "matchedBookId": None,
+            "narrator": None, "selfServe": False, "companionRequestId": None, "targetBookId": None, "createdAt": STAMP,
+            **more})
+        return self.requests[-1]
 
     def lock(self, username):
         """Fail so many logins that the account is locked for a while."""
@@ -1041,14 +1313,25 @@ class FakeBookOrbit(FakeApp):
             raise self.error(400, found)
 
     def authorize(self, call):
-        """Admit administrators with a valid access token."""
+        """Admit a valid access token as far as its account may go."""
         if call.path in self.PUBLIC:
             return
-        token = call.headers.get("authorization", "").removeprefix("Bearer ")
-        if token not in self.sessions:
+        user = self._user(call)
+        if user is None:
             raise self.error(401, "Unauthorized")
-        if not self.sessions[token][1]["superuser"]:
-            raise self.error(403, "Forbidden resource")
+        moderator = {"book_request_access", "manage_book_requests"} <= set(user.get("permissions", ()))
+        if not user["superuser"] and not re.fullmatch(self.MODERATOR if moderator else self.EVERYBODY, call.line):
+            raise self.error(403, "Missing permission")
+
+    def _user(self, call):
+        """Return the account behind the access token of a call, or None."""
+        token = call.headers.get("authorization", "").removeprefix("Bearer ")
+        return self.sessions[token][1] if token in self.sessions and token not in self.expired else None
+
+    def _sees(self, call, library):
+        """Tell whether the account of a call has access to a library."""
+        user = self._user(call)
+        return user["superuser"] or library in user["libraries"]
 
     # -- start and accounts
     @route("GET /health")
@@ -1083,6 +1366,8 @@ class FakeBookOrbit(FakeApp):
                                 "clientKind": _choice("web", "native"), "deviceLabel": _text(0, 100)},
                     ("username", "password"))
         user = self.users.get(call.body["username"])
+        if user and not user["active"]:
+            raise self.error(401, "Invalid credentials")
         if user is None or user["password"] != call.body["password"]:
             if user:
                 user["failed"] += 1
@@ -1091,15 +1376,104 @@ class FakeBookOrbit(FakeApp):
             raise self.error(401, "Account temporarily locked after too many failed sign-in attempts",
                              errorCode="account_locked", retryAfterSeconds=840)
         user["failed"] = 0
+        access, refresh = self._open_session(user)
+        # Only a native client gets the refresh token in the body.
+        native = {"refreshToken": refresh} if call.body.get("clientKind") == "native" else {}
+        return {"accessToken": access, "accessTokenExpiresAt": STAMP, "sessionId": len(self.issued), **native,
+                "user": {"id": user["id"], "username": call.body["username"], "isSuperuser": user["superuser"]}}
+
+    def _open_session(self, user):
+        """Return the access token and the refresh token of a new session."""
         number = len(self.issued)
         access = f"eyJLoginFake{number}.payload.{hashlib.sha256(b'access %d' % number).hexdigest()}"
         refresh = hashlib.sha256(b"refresh %d" % number).hexdigest()
         self.sessions[access] = (refresh, user)
         self.issued.update((access, refresh))
-        # Only a native client gets the refresh token in the body.
-        native = {"refreshToken": refresh} if call.body.get("clientKind") == "native" else {}
-        return {"accessToken": access, "accessTokenExpiresAt": STAMP, "sessionId": number, **native,
-                "user": {"id": 1, "username": call.body["username"], "isSuperuser": user["superuser"]}}
+        return access, refresh
+
+    @route("POST /auth/refresh")
+    def _refresh_session(self, call):
+        for access, (refresh, user) in list(self.sessions.items()):
+            if refresh == call.body["refreshToken"]:
+                del self.sessions[access]
+                access, refresh = self._open_session(user)
+                return {"accessToken": access, "accessTokenExpiresAt": STAMP, "refreshToken": refresh}
+        raise self.error(401, "Unauthorized")
+
+    # -- accounts
+    def _account(self, number):
+        """Return the account with an id."""
+        return self.find(list(self.users.values()), number)
+
+    def _link(self, user, status):
+        """Return the answer that carries a link for a new password."""
+        token = hashlib.sha256(b"link %d" % len(self.links)).hexdigest()
+        self.links[token] = user["username"]
+        self.issued.add(token)
+        return Reply(status, {"id": user["id"], "username": user["username"], "name": user["name"],
+                              "resetUrl": f"https://books.k8s.test/reset-password?token={token}",
+                              "resetLinkExpiresAt": STAMP})
+
+    @route("GET /users")
+    def _list_users(self, call):
+        rows = [{"id": user["id"], "username": user["username"], "name": user["name"], "email": user["email"],
+                 "active": user["active"], "isSuperuser": user["superuser"], "permissions": user["permissions"],
+                 "libraryAccessCount": len(user["libraries"])} for user in self.users.values()
+                if call.query.get("search", "").lower() in f"{user['username']} {user['email']}".lower()]
+        return {"users": rows, "total": len(rows)}
+
+    @route("POST /users")
+    def _add_account(self, call):
+        self._check(call.body, {"username": _text(3, 100), "name": _text(), "email": _text(3), "libraryIds": _each(
+            _integer(1)), "permissionNames": _each(_choice(*PERMISSIONS))}, ("username", "name", "email"))
+        if call.body["username"].lower() in [name.lower() for name in self.users]:
+            raise self.error(409, "Username already taken")
+        if call.body["email"] in [user["email"] for user in self.users.values()]:
+            raise self.error(409, "Email already in use")
+        # Without a list the account gets the libraries of new accounts.
+        self.claim(call.body["username"], "", False, name=call.body["name"], email=call.body["email"],
+                   permissions=call.body.get("permissionNames", []),
+                   libraries=call.body.get("libraryIds", self.default_libraries))
+        return self._link(self.users[call.body["username"]], 201)
+
+    @route(r"PATCH /users/(\d+)")
+    def _patch_account(self, call, number):
+        self._check(call.body, {"name": _text(), "email": _text(3), "active": _bool})
+        self._account(number).update(call.body)
+        return {"id": number}
+
+    @route(r"PUT /users/(\d+)/permissions")
+    def _put_account_permissions(self, call, number):
+        self._check(call.body, {"permissionNames": _each(_choice(*PERMISSIONS))}, ("permissionNames",))
+        self._account(number)["permissions"] = call.body["permissionNames"]
+        return Reply(204)
+
+    @route(r"GET /users/(\d+)/libraries")
+    def _get_account_libraries(self, _call, number):
+        return self._account(number)["libraries"]
+
+    @route(r"PUT /users/(\d+)/libraries")
+    def _put_account_libraries(self, call, number):
+        self._check(call.body, {"libraryIds": _each(_integer(1))}, ("libraryIds",))
+        self._account(number)["libraries"] = call.body["libraryIds"]
+        return Reply(204)
+
+    @route(r"POST /users/(\d+)/reset-password")
+    def _make_link(self, _call, number):
+        return self._link(self._account(number), 201)
+
+    @route("POST /auth/reset-password")
+    def _set_password(self, call):
+        user = self.users.get(self.links.pop(call.body["token"], None))
+        if user is None:
+            raise self.error(400, "Invalid or expired reset token")
+        password = call.body["newPassword"]
+        if len(password) < 8 or not all(re.search(kind, password) for kind in ("[a-z]", "[A-Z]", r"\d")):
+            raise self.error(400, ["Password must contain at least one uppercase letter, one lowercase letter, and one "
+                                   "digit"])
+        user.update(password=password, failed=0)
+        self.sessions = {access: session for access, session in self.sessions.items() if session[1] is not user}
+        return Reply(204)
 
     @route("POST /auth/logout")
     def _logout(self, call):
@@ -1180,14 +1554,15 @@ class FakeBookOrbit(FakeApp):
     @route("PUT /metadata-preferences/providers")
     def _put_providers(self, call):
         self._check(call.body, {name: lambda value, known=config: isinstance(value, dict) and not problems(
-            value, {key: _bool if key == "enabled" else _text(0, 5000) for key in known})
+            value, {key: _bool if key.lower().endswith("enabled") else _text(0, 5000) for key in known})
             for name, config in PROVIDERS.items()})
         wanted = {name: {**config, **call.body.get(name, {})} for name, config in self.providers.items()}
         for name in ("google", "comicvine"):
             wanted[name]["apiKey"] = wanted[name]["apiKey"].strip()
         wanted["hardcover"]["apiKey"] = _bare_token(wanted["hardcover"]["apiKey"])
         # A Google without a key is switched off without a word, the two others are an error.
-        wanted["google"]["enabled"] = wanted["google"]["enabled"] and bool(wanted["google"]["apiKey"])
+        for switch in ("enabled", "coverSearchEnabled"):
+            wanted["google"][switch] = wanted["google"][switch] and bool(wanted["google"]["apiKey"])
         for name, title in (("hardcover", "Hardcover"), ("comicvine", "ComicVine")):
             if wanted[name]["enabled"] and not wanted[name]["apiKey"]:
                 raise self.error(400, f"{title} requires an API key before it can be enabled")
@@ -1205,7 +1580,8 @@ class FakeBookOrbit(FakeApp):
 
     @route("PUT /metadata-preferences/global")
     def _put_rules(self, call):
-        self._check(call.body, {"fields": _shape(RULES, optional=RULES), "options": _shape(OPTIONS)}, ("fields",))
+        self._check(call.body, {"fields": _shape(RULES, optional=RULES), "options": _shape(
+            OPTIONS, optional=("audiobookSourcesForEbooks",))}, ("fields",))
         # What the body leaves out goes back to the built-in rule, not to the stored one.
         self.rules = {**copy.deepcopy(DEFAULT_RULES), **call.body["fields"]}
         self.options = call.body.get("options") or copy.deepcopy(DEFAULT_OPTIONS)
@@ -1232,6 +1608,29 @@ class FakeBookOrbit(FakeApp):
         self._check(call.body, AUTO_FETCH, AUTO_FETCH)
         self.auto_fetch = call.body
         return self.auto_fetch
+
+    @route("GET /book-metadata-fetch/status")
+    def _get_lookups(self, _call):
+        return self.lookups
+
+    @route("GET /book-metadata-fetch/config/libraries")
+    def _get_library_lookups(self, _call):
+        return [{**self.auto_fetch, "libraryId": row["id"], "libraryName": row["name"], "override": None,
+                 "lastRunAt": self.last_lookup.get(row["id"]), "lastQueuedCount": None} for row in self.libraries]
+
+    @route(r"POST /book-metadata-fetch/run/(\d+)")
+    def _look_up(self, call, number):
+        self._check(call.body, {"ignoreCache": _bool})
+        row = self.find(self.libraries, number)
+        self.last_lookup[row["id"]] = datetime.datetime.now(datetime.timezone.utc).isoformat()[:23] + "Z"
+        self.lookups.update(paused=False, queued=self.lookups["queued"] + self.books_of.get(row["id"], 0))
+        return {"queued": self.books_of.get(row["id"], 0)}
+
+    @route("POST /book-metadata-fetch/retry-failed")
+    def _retry_lookups(self, _call):
+        again, self.lookups["failed"] = self.lookups["failed"], 0
+        self.lookups["queued"] += again
+        return {"requeued": again}
 
     # -- metadata add-ons
     def _ask_add_on(self, row):
@@ -1325,8 +1724,8 @@ class FakeBookOrbit(FakeApp):
                 "truncated": False}
 
     @route("GET /libraries")
-    def _list_libraries(self, _call):
-        return self.libraries
+    def _list_libraries(self, call):
+        return [library for library in self.libraries if self._sees(call, library["id"])]
 
     @route("POST /libraries")
     def _add_library(self, call):
@@ -1408,6 +1807,111 @@ class FakeBookOrbit(FakeApp):
                  "targetFolderId": library["folders"][0]["id"]}
         self.docks[number] = {**self.docks.get(number, fresh), **call.body}
         return self._dock_entry(library)
+
+    # -- books
+    def _matches(self, book, rule):
+        """Tell whether a book passes one rule of a filter, or a group of them."""
+        if rule["type"] == "group":
+            return {"AND": all, "OR": any}[rule["join"]](self._matches(book, part) for part in rule["rules"])
+        name, value = (rule["field"], rule["operator"]), rule.get("value")
+        if name == ("author", "includesAny"):
+            return any(_plain(wanted) in _plain(author) for wanted in value for author in book["authors"])
+        if name == ("title", "contains"):
+            return _plain(value) in _plain(book["title"] or "")
+        if name == ("addedAt", "withinLast"):
+            return book["age"] <= value
+        if name == ("format", "includesAny"):
+            return bool(set(value) & set(book["formats"]))
+        if name == ("fileAvailability", "isPresent"):
+            return book["status"] == "present"
+        raise self.error(400, "Invalid book query")
+
+    @route(r"POST /libraries/(\d+)/books")
+    def _list_books(self, call, number):
+        if not self._sees(call, number):
+            raise self.error(403, "No library access")
+        rows = [{"id": book["id"], "libraryId": number, "status": book["status"], "title": book["title"],
+                 "authors": book["authors"], "files": [{"format": name} for name in book["formats"]]}
+                for book in self.books if book["libraryId"] == number
+                and self._matches(book, call.body["filter"])]
+        page = call.body["pagination"]
+        return Reply(201, {"items": rows[page["page"] * page["size"]:][:page["size"]], "total": len(rows), **page})
+
+    @route(r"GET /books/(\d+)")
+    def _get_book(self, call, number):
+        book = self.find(self.books, number)
+        if not self._sees(call, book["libraryId"]):
+            raise self.error(404, f"Book {number} not found")
+        return {"id": number, "title": book["title"], "folderPath": book["folder"], "files": []}
+
+    # -- requests
+    @route("GET /admin/book-request-automation")
+    def _get_automation(self, _call):
+        return self.automation
+
+    @route("PUT /admin/book-request-automation")
+    def _put_automation(self, call):
+        self._check(call.body, {"autoGrabEnabled": _bool, "autoSearchEnabled": _bool, "destinations": _object})
+        for kind, place in call.body.get("destinations", {}).items():
+            library = self.find(self.libraries, place["libraryId"])
+            # The first folder stands for none.
+            self.automation["destinations"][kind] = {"libraryId": library["id"],
+                                                     "folderId": library["folders"][0]["id"]}
+        self.automation.update({key: value for key, value in call.body.items() if key != "destinations"})
+        return self.automation
+
+    @route("GET /admin/book-requests")
+    def _list_requests(self, call):
+        views = {"needs_action": ("pending", "approved", "needs_review", "failed")}
+        rows = [row for row in self.requests if row["status"] in views[call.query["view"]]]
+        page, limit = int(call.query["page"]), int(call.query["limit"])
+        return {"items": rows[(page - 1) * limit:][:limit], "total": len(rows)}
+
+    def _expect(self, number, statuses, step):
+        """Return a request in one of some states, or refuse the step."""
+        row = self.find(self.requests, number)
+        if row["status"] not in statuses:
+            raise self.error(400, f"Only a pending request can be {step}; this one is {row['status']}")
+        return row
+
+    @route(r"POST /admin/book-requests/(\d+)/approve")
+    def _approve(self, call, number):
+        self._check(call.body, {"decisionNote": _text(0, 2000), "targetLibraryId": _integer(1)})
+        row = self._expect(number, ("pending",), "approved")
+        library = call.body.get("targetLibraryId", row["targetLibraryId"])
+        if library is None:
+            raise self.error(400, "Pick a destination library before approving this request",
+                             errorCode="BOOK_REQUEST_DESTINATION_REQUIRED")
+        if library != row["targetLibraryId"] and not self._sees(call, library):
+            raise self.error(403, "No access to this library")
+        row.update(status="approved", decisionNote=call.body.get("decisionNote"), targetLibraryId=library)
+        self.notices.append(f'"{row["title"]}" was approved')
+        return row
+
+    @route(r"POST /admin/book-requests/(\d+)/reject")
+    def _reject(self, call, number):
+        self._check(call.body, {"decisionNote": _text(0, 2000)})
+        row = self._expect(number, ("pending",), "rejected")
+        row.update(status="rejected", decisionNote=call.body.get("decisionNote"))
+        self.notices.append(f'"{row["title"]}": {row["decisionNote"]}')
+        return row
+
+    @route(r"POST /admin/book-requests/(\d+)/fulfill")
+    def _fulfill(self, call, number):
+        self._check(call.body, {"matchedBookId": _integer(1), "note": _text(0, 2000)}, ("matchedBookId",))
+        row = self._expect(number, self.OPEN, "fulfilled")
+        book = next((book for book in self.books if book["id"] == call.body["matchedBookId"]), None)
+        if book is None or not self._sees(call, book["libraryId"]):
+            raise self.error(400, "That book no longer exists")
+        # The other half of a pair is closed with it when the book has that format too.
+        half = next((other for other in self.requests if other["id"] == row["companionRequestId"]), None)
+        rows = [row, half] if half and half["status"] in self.OPEN and set(book["formats"]) & set(
+            self.MEDIA[half["mediaKind"]]) else [row]
+        for closed in rows:
+            closed.update(status="available", matchedBookId=book["id"])
+            self.notices.append(f'"{closed["title"]}" is ready')
+        row["decisionNote"] = call.body.get("note", row["decisionNote"])
+        return row
 
     # -- refresh
     @route("POST /books/bulk-refresh-metadata")

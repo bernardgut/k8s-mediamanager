@@ -580,8 +580,8 @@ runAsNonRoot: true
 runAsUser: {{ .Values.global.puid }}
 runAsGroup: {{ .Values.global.pgid }}
 fsGroup: {{ .Values.global.pgid }}
-{{- /* WARNING: without OnRootMismatch, a CSI driver with fsGroupPolicy File chown-walks the
-whole media volume on every pod start. */}}
+{{- /* WARNING: without OnRootMismatch, the kubelet changes the group of every file of a volume at each pod start when
+its CSI driver has the fsGroupPolicy File. */}}
 fsGroupChangePolicy: OnRootMismatch
 seccompProfile:
   type: RuntimeDefault
@@ -818,6 +818,7 @@ metadata:
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" .context "component" .component) | nindent 4 }}
 spec:
+  revisionHistoryLimit: {{ .context.Values.global.revisionHistoryLimit }}
   strategy:
     type: Recreate
   replicas: 1

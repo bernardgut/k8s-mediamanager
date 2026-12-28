@@ -79,3 +79,14 @@ tests:
       - matchRegex:
           path: spec.groups[0].rules[0].annotations.summary
           pattern: '^\{\{ \$labels\.app \}\}: \{\{ \$labels\.source \}\} health error for 30 min$'
+  - it: alerts on an app of the release that restarts again and again, with the labels for daily alerts
+    template: templates/prometheusrule.yaml
+    set:
+      global.prometheusRule.enabled: true
+      global.prometheusRule.dailyAlertLabels: {repeat: daily}
+    asserts:
+      - equal: {path: "spec.groups[1].rules[0].alert", value: KmmRestarts}
+      - equal: {path: "spec.groups[1].rules[0].labels", value: {severity: warning, repeat: daily}}
+      - matchRegex:
+          path: spec.groups[1].rules[0].expr
+          pattern: 'namespace="NAMESPACE", pod=~"RELEASE-NAME-k8s-mediamanager-\.\+"\}\[24h\]\)\) > 3$'

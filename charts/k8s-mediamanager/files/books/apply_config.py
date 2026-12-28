@@ -4,6 +4,7 @@
 Runs in global.pythonImage with the standard library only. See README "Books: settings as code".
 """
 import argparse
+import datetime
 import http.client
 import json
 import re
@@ -16,8 +17,8 @@ import urllib.request
 
 # WARNING: Helm reads these two lines to refuse other images; bump them only after the README
 # "Upgrading Bindery and BookOrbit" review.
-SUPPORTED_BINDERY = "1.57.0"
-SUPPORTED_BOOKORBIT = "3.13.0"
+SUPPORTED_BINDERY = "1.58.0"
+SUPPORTED_BOOKORBIT = "3.14.0"
 
 EXIT_OK, EXIT_ERROR, EXIT_INVALID, EXIT_GUARD, EXIT_NOT_CONVERGED = 0, 1, 2, 3, 4
 
@@ -57,13 +58,22 @@ class Unreachable(Fail):
 
 
 # -- log and secrets ---------------------------------------------------------------------------------
+def _spellings(value):
+    """Return every spelling of a secret that an error can quote."""
+    return {value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
+            urllib.parse.quote(value), urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)}
+
+
 def register_secret(value):
     """Mask value in everything that is logged from now on, in each spelling an error can quote, and return it."""
     if isinstance(value, str) and len(value) >= 4:
-        _secrets.update((
-            value, json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1], repr(value)[1:-1],
-            urllib.parse.quote(value), urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)))
+        _secrets.update(_spellings(value))
     return value
+
+
+def forget_secret(value):
+    """Stop masking a credential that is no longer valid, so that a long run does not collect them."""
+    _secrets.difference_update(_spellings(value))
 
 
 def redact(text):
@@ -210,6 +220,14 @@ def _api_error(error, call):
     return ApiError(error.code, call, redact(detail)[:400], code, retry_after)
 
 
+def _leave(api, body, headers=None):
+    """End a session; one that stays open ends by itself later."""
+    try:
+        api.exchange("POST", "/auth/logout", body, headers=headers, session=True)
+    except Fail as error:
+        log(f"WARNING signing out failed: {error.message}")
+
+
 def wait_until(probe, what, seconds):
     """Return probe's answer once it no longer raises; the last failure ends the wait."""
     deadline = time.monotonic() + seconds
@@ -237,6 +255,7 @@ class Pass:
         self.prefix = prefix
         self.changes = 0
         self.codes = []
+        self.faults = []
         self.warnings = []
 
     def change(self, what, old=None, new=None):
@@ -263,6 +282,12 @@ class Pass:
             self.warnings.append(message)
             log(f"WARNING {message}")
 
+    def fault(self, message, code=EXIT_ERROR):
+        """Log something broken that no setting can mend: the run goes on, and its Job fails at the end."""
+        if self.writes:
+            self.faults.append(code)
+        self.warn(message)
+
     def attempt(self, what, step, *args):
         """Run one independent step; after a failure the run goes on with the others."""
         try:
@@ -273,10 +298,11 @@ class Pass:
             return None
 
     def exit_code(self):
-        """Return 0, or the code of the failed steps: 1 as soon as another try could help."""
-        if not self.codes:
+        """Return 0, or the code of the failed steps and faults: 1 as soon as another try could help."""
+        codes = self.codes + self.faults
+        if not codes:
             return EXIT_OK
-        return EXIT_ERROR if EXIT_ERROR in self.codes else self.codes[0]
+        return EXIT_ERROR if EXIT_ERROR in codes else codes[0]
 
 
 def _short(value):
@@ -323,7 +349,8 @@ class Bindery:
     """Settings of Bindery."""
 
     KEYS = ("settings", "secretSettings", "qualityProfiles", "metadataProfiles", "defaultQualityProfile",
-            "defaultMetadataProfile", "downloadClient", "prowlarr", "indexerDefaults", "indexers", "clearRefused")
+            "defaultMetadataProfile", "downloadClient", "prowlarr", "indexerDefaults", "indexers", "clearRefused",
+            "requests")
     SECRET_FLAGS = {"hardcover.api_token": "hardcoverTokenConfigured", "googlebooks.apiKey": "googleBooksKeyConfigured"}
     PROFILE_FIELDS = ("cutoff", "upgradeAllowed", "removeReplaced", "preferredNarrators", "editionPreference")
     # A PUT replaces the row, so every field is sent; these are the values of a fresh installation.
@@ -334,11 +361,12 @@ class Bindery:
                       "seedRatio", "seedTimeMinutes", "inactiveSeedTimeMinutes")
     AUTO_GRAB = "autoGrab.enabled"
     # What Bindery writes about a release without a book in it.
-    WORTHLESS = re.compile(r"holds only an archive|no book files found in|too small to be a book"
-                           r"|looks like video content")
+    WORTHLESS = re.compile(r"holds only an archive|no book files (?:found in|in this torrent)"
+                           r"|too small to be a book|looks like video content")
     # What it writes about a book its settings do not allow. An audiobook with some matching tracks is a pack that
     # holds the wanted book too, so it waits for a person.
     REFUSED = re.compile(r"the file says it is|allows only|not in quality profile"
+                         r"|nothing was imported: \d+ file\(s\) look like a different book"
                          r"|the files contain .*\(0 of \d+ tracks match\)")
     # What it writes when it gives up; the reason is in the message before.
     GAVE_UP = re.compile(r"import retry limit reached|no longer available in the client")
@@ -361,6 +389,8 @@ class Bindery:
         for name, fields in {"indexerDefaults": desired.get("indexerDefaults"),
                              **(desired.get("indexers") or {})}.items():
             _check_keys(fields or {}, f"indexers.{name}", self.INDEXER_FIELDS)
+        if desired.get("requests"):
+            _check_keys(desired["requests"], "requests", (), ("username", "password"))
 
     def wait(self, seconds):
         """Wait until the supported version answers its readiness route."""
@@ -417,7 +447,7 @@ class Bindery:
     def sign_out(self):
         """End the session of this run."""
         if self.cookie:
-            self.api.exchange("POST", "/auth/logout", {}, headers={"Cookie": self.cookie}, session=True)
+            _leave(self.api, {}, {"Cookie": self.cookie})
 
     def reconcile(self, step):
         """Compare every declared object and write the differences when the pass may write."""
@@ -432,6 +462,8 @@ class Bindery:
         step.attempt("settings", self._settings, step, wanted)
         step.attempt("quality profiles", self._quality_profiles, step)
         step.attempt("metadata profiles", self._metadata_profiles, step)
+        if self.desired.get("requests"):
+            step.attempt("requests", self._requests, step, self.desired["requests"])
         if self.desired.get("downloadClient"):
             step.attempt("download client", self._download_client, step)
         else:
@@ -522,10 +554,47 @@ class Bindery:
             step.change("authentication mode", config["mode"], "enabled")
             if step.writes:
                 self.api.send("PUT", "/auth/mode", {"mode": "enabled"})
-        others = [user["username"] for user in self.api.get("/auth/users") or []
-                  if user["username"] != self.desired["admin"]["username"]]
+        declared = (self.desired["admin"]["username"], (self.desired.get("requests") or {}).get("username"))
+        others = [user["username"] for user in self.api.get("/auth/users") or [] if user["username"] not in declared]
         if others:
-            step.warn(f"Bindery has more accounts than the declared one: {', '.join(others)}")
+            step.warn(f"Bindery has accounts that are not declared: {', '.join(others)}")
+
+    def _requests(self, step, account):
+        """Keep the account that hands in the requests of BookOrbit: a requester whose requests need no approval."""
+        name, password = account["username"], account["password"]
+        row = {user["username"]: user for user in self.api.get("/auth/users") or []}.get(name)
+        if row is None:
+            step.change(f"account {name}: create")
+            if not step.writes:
+                return
+            row = self.api.send("POST", "/auth/users", {"username": name, "password": password, "role": "requester"})
+        elif row["role"] == "admin":
+            raise Fail(EXIT_GUARD, f"the account {name} is an administrator; requests need an account of their own")
+        elif not self._opens(name, password):
+            step.change(f"account {name}: password", MASK, MASK)
+            if step.writes:
+                # WARNING: this ends every session of the account.
+                self.api.send("PUT", f"/auth/users/{row['id']}/reset-password", {"password": password})
+        # Bindery makes a common user out of a role it does not know.
+        if step.differences(f"account {name}", row, {"role": "requester"}) and step.writes:
+            self.api.send("PUT", f"/auth/users/{row['id']}/role", {"role": "requester"})
+        if step.differences(f"account {name}", row, {"autoApproveRequests": True}) and step.writes:
+            self.api.send("PUT", f"/auth/users/{row['id']}/auto-approve", {"enabled": True})
+
+    def _opens(self, username, password):
+        """Tell whether a password opens an account."""
+        try:
+            headers, _ = self.api.exchange("POST", "/auth/login", {"username": username, "password": password},
+                                           session=True)
+        except ApiError as error:
+            if error.status != 401:
+                raise
+            return False
+        cookies = [value.split(";")[0] for value in headers.get_all("Set-Cookie") or []]
+        for cookie in cookies:
+            register_secret(cookie.partition("=")[2])
+        _leave(self.api, {}, {"Cookie": "; ".join(cookies)})
+        return True
 
     def _settings(self, step, wanted):
         """Write the plain settings, checked against the app's own list of keys."""
@@ -572,7 +641,7 @@ class Bindery:
                 self.api.send("PUT", f"/setting/{key}", {"value": value})
         # Asked again, because Bindery's verdict belongs to the token it had before.
         if self.api.get("/system/status").get("hardcoverTokenRejected"):
-            step.warn("Hardcover rejects the stored token")
+            step.fault("Hardcover rejects the stored token", EXIT_GUARD)
 
     def _quality_profiles(self, step):
         """Create or update the quality profiles and the default one."""
@@ -701,7 +770,7 @@ class Bindery:
         if health.get("status") == "ok":
             log(f"download client {name}: healthy, {health.get('message', '')}")
         else:
-            step.warn(f"download client {name}: {health.get('status')}, {health.get('message', '')}")
+            step.fault(f"download client {name}: {health.get('status')}, {health.get('message', '')}")
 
     def _prowlarr(self, step):
         """Create or update the Prowlarr connection, sync its indexers and set their limits."""
@@ -766,7 +835,7 @@ class BookOrbit:
     """Settings of BookOrbit."""
 
     KEYS = ("appSettings", "apiKeys", "startingPermissions", "newUserLibraries", "providers", "externalProviders",
-            "metadata", "autoFetch", "dock", "libraries", "refreshNewBooksDays")
+            "metadata", "autoFetch", "dock", "libraries", "refreshNewBooksDays", "refreshAllBooksDays", "requests")
     FIELDS = ("title", "subtitle", "description", "cover", "audioCover", "authors", "publisher", "isbn",
               "publishedYear", "originalPublishedYear", "language", "pageCount", "communityRating", "seriesName",
               "seriesIndex", "genres", "narrators", "duration", "abridged")
@@ -791,6 +860,8 @@ class BookOrbit:
     IMPLIED = {"library_generate_read_aloud": "library_upload", "library_merge_books": "library_edit_metadata",
                "manage_book_requests": "book_request_access", "book_request_auto_approve": "book_request_access",
                "book_request_self_fulfill": "book_request_access"}
+    # All that the account for the requests may do.
+    REQUEST_PERMISSIONS = ["book_request_access", "manage_book_requests"]
     DOCK_OVERRIDES = ("autoFetchMetadata", "autoFinalizeEnabled", "autoFinalizeThreshold", "autoFinalizeMetadataMode")
     DOCK_FIELDS = ("enabled", "folderName", "autoJoin", "keepOriginal")
     DOCK_SETTINGS = ("autoFetchMetadata", "autoFinalizeEnabled", "autoFinalizeThreshold", "autoFinalizeLibraryId",
@@ -812,6 +883,11 @@ class BookOrbit:
         names = desired.get("newUserLibraries")
         if names not in (None, "all") and (isinstance(names, str) or set(names) - set(libraries)):
             raise Fail(EXIT_INVALID, "newUserLibraries must be all or a list of declared libraries")
+        requests = desired.get("requests")
+        if requests:
+            _check_keys(requests, "requests", (), ("library", "username", "name", "email", "password"))
+            if requests["library"] not in libraries:
+                raise Fail(EXIT_INVALID, f"requests.library: {requests['library']} is not a declared library")
 
     def _rules(self, wanted, where, more=()):
         """Expand {providers, fields} into one rule per metadata field, or None when nothing is declared."""
@@ -857,8 +933,17 @@ class BookOrbit:
                     raise Fail(EXIT_GUARD, f"BookOrbit refuses the new admin account: {error.detail}") from None
                 if error.status != 409:
                     raise
-        reply = self._login({"username": admin["username"], "password": admin["password"], "clientKind": "native",
-                             "deviceLabel": "settings job"})
+        try:
+            reply = self._login({"username": admin["username"], "password": admin["password"], "clientKind": "native",
+                                 "deviceLabel": "settings job"})
+        except ApiError as error:
+            if error.error_code.upper() == "ACCOUNT_LOCKED":
+                raise Fail(EXIT_GUARD, f"the account {admin['username']} is locked for {error.retry_after} s after "
+                                       "wrong passwords") from None
+            if error.status == 401:
+                raise Fail(EXIT_GUARD, f"BookOrbit refuses the password of {admin['username']} from the Secret; "
+                                       "make both the same, then run again") from None
+            raise
         self.refresh_token = register_secret(reply["refreshToken"])
         self.api.headers["Authorization"] = "Bearer " + register_secret(reply["accessToken"])
         if not reply["user"]["isSuperuser"]:
@@ -875,21 +960,14 @@ class BookOrbit:
             try:
                 return self.api.exchange("POST", "/auth/login", body, session=True)[1]
             except ApiError as error:
-                if error.status == 429 and attempt == 1:
-                    time.sleep(min(error.retry_after or 60, 90))
-                    continue
-                if error.error_code.upper() == "ACCOUNT_LOCKED":
-                    raise Fail(EXIT_GUARD, f"the account {body['username']} is locked for {error.retry_after} s after "
-                                           "wrong passwords") from None
-                if error.status == 401:
-                    raise Fail(EXIT_GUARD, f"BookOrbit refuses the password of {body['username']} from the Secret; "
-                                           "make both the same, then run again") from None
-                raise
+                if error.status != 429 or attempt == 2:
+                    raise
+                time.sleep(min(error.retry_after or 60, 90))
 
     def sign_out(self):
         """Revoke the session of this run."""
         if self.refresh_token:
-            self.api.exchange("POST", "/auth/logout", {"refreshToken": self.refresh_token}, session=True)
+            _leave(self.api, {"refreshToken": self.refresh_token})
 
     def reconcile(self, step):
         """Compare every declared object and write the differences when the pass may write."""
@@ -906,12 +984,17 @@ class BookOrbit:
         step.attempt("starting permissions", self._starting_permissions, step)
         if complete:
             step.attempt("libraries of new accounts", self._new_user_libraries, step, ids)
+        if complete and self.desired.get("requests"):
+            step.attempt("requests", self._requests, step, self.desired["requests"], ids)
 
     def after(self, step):
-        """Refresh the metadata of new books, which also writes it into their files."""
-        days = self.desired.get("refreshNewBooksDays")
-        if days and self.refresh:
-            step.attempt("metadata refresh", self._refresh_new_books, step, days)
+        """Renew the metadata of a library that has waited long, then that of new books, also in their files."""
+        if not self.refresh:
+            return
+        for key, what, refresh in (("refreshAllBooksDays", "old books", self._refresh_old_books),
+                                   ("refreshNewBooksDays", "metadata refresh", self._refresh_new_books)):
+            if self.desired.get(key):
+                step.attempt(what, refresh, step, self.desired[key])
 
     def _app_settings(self, step):
         """Write the simple app settings and the API-key switch."""
@@ -989,7 +1072,9 @@ class BookOrbit:
         if row["status"] not in ("ok", "stale"):
             step.warn(f"metadata add-on {key} is {row['status']}")
             if step.writes:
-                self.api.send("POST", f"/metadata-http-providers/{row['id']}/test", {}, timeout=120)
+                answer = self.api.send("POST", f"/metadata-http-providers/{row['id']}/test", {}, timeout=120)
+                if not answer["ok"]:
+                    step.fault(f"metadata add-on {key} does not answer: {answer['error']}")
         if not row["enabled"]:
             step.change(f"metadata add-on {key}: enabled", False, True)
             if step.writes:
@@ -1167,6 +1252,111 @@ class BookOrbit:
             if step.writes:
                 self.api.send("PUT", "/app-settings/default-library-access", {"libraryIds": sorted(wanted)})
 
+    def _requests(self, step, wanted, ids):
+        """Leave requests to the account that hands them to Bindery, and give them its library by default."""
+        library = ids.get(wanted["library"])
+        if library is None:
+            step.change(f"requests: wait for the new library {wanted['library']}")
+            return
+        current = self.api.get("/admin/book-request-automation")
+        kinds = ("ebook", "audiobook")
+        stored = {**current, **{kind: (current["destinations"][kind] or {}).get("libraryId") for kind in kinds}}
+        # Two apps that download into one library would get in each other's way.
+        changed = step.differences("requests", stored, {"autoGrabEnabled": False, "autoSearchEnabled": False,
+                                                        **dict.fromkeys(kinds, library)})
+        if changed and step.writes:
+            self.api.send("PUT", "/admin/book-request-automation", {
+                "autoGrabEnabled": False, "autoSearchEnabled": False,
+                "destinations": {kind: {"libraryId": library, "folderId": None} for kind in kinds}})
+        self._request_account(step, wanted, library)
+
+    def _request_account(self, step, wanted, library):
+        """Create or correct the account that answers the requests."""
+        name = wanted["username"]
+        query = urllib.parse.urlencode({"search": name, "pageSize": 100})
+        row = {user["username"].casefold(): user for user in self.api.get(f"/users?{query}")["users"]
+               }.get(name.casefold())
+        if row is None:
+            query = urllib.parse.urlencode({"search": wanted["email"], "pageSize": 100})
+            for other in self.api.get(f"/users?{query}")["users"]:
+                if other["email"].casefold() == wanted["email"].casefold():
+                    raise Fail(EXIT_GUARD, f"the account {other['username']} has the e-mail address of the new account "
+                                           f"{name}; delete it in BookOrbit if it is the old one")
+            step.change(f"account {name}: create")
+            if step.writes:
+                made = self.api.send("POST", "/users", {
+                    "username": name, "name": wanted["name"], "email": wanted["email"],
+                    "permissionNames": self.REQUEST_PERMISSIONS, "libraryIds": [library]})
+                self._set_password(made, wanted["password"])
+            return
+        if row["isSuperuser"]:
+            raise Fail(EXIT_GUARD, f"the account {name} is an administrator; requests need an account of their own")
+        path = f"/users/{row['id']}"
+        profile = step.differences(f"account {name}", row, {"active": True, "name": wanted["name"],
+                                                            "email": wanted["email"]})
+        if profile and step.writes:
+            self.api.send("PATCH", path, profile)
+        current = {"permissions": sorted(row["permissions"]), "libraries": self.api.get(f"{path}/libraries")}
+        changed = step.differences(f"account {name}", current,
+                                   {"permissions": self.REQUEST_PERMISSIONS, "libraries": [library]})
+        if "permissions" in changed and step.writes:
+            self.api.send("PUT", f"{path}/permissions", {"permissionNames": self.REQUEST_PERMISSIONS})
+        if "libraries" in changed and step.writes:
+            self.api.send("PUT", f"{path}/libraries", {"libraryIds": [library]})
+        # BookOrbit refuses even the right password of an account that is switched off.
+        if (row["active"] or step.writes) and not self._opens(name, wanted["password"]):
+            step.change(f"account {name}: password", MASK, MASK)
+            if step.writes:
+                self._set_password(self.api.send("POST", f"{path}/reset-password"), wanted["password"])
+
+    def _set_password(self, answer, password):
+        """Set a password through the link that BookOrbit makes for a new account or a forgotten password."""
+        register_secret(answer["resetUrl"])
+        token = urllib.parse.parse_qs(urllib.parse.urlsplit(answer["resetUrl"]).query)["token"][0]
+        self.api.send("POST", "/auth/reset-password", {"token": register_secret(token), "newPassword": password})
+
+    def _opens(self, username, password):
+        """Tell whether a password opens an account."""
+        try:
+            reply = self._login({"username": username, "password": password, "clientKind": "native",
+                                 "deviceLabel": "settings job"})
+        except ApiError as error:
+            if error.status != 401:
+                raise
+            # BookOrbit names the lock only to somebody with the right password.
+            return error.error_code.upper() == "ACCOUNT_LOCKED"
+        register_secret(reply["accessToken"])
+        _leave(self.api, {"refreshToken": register_secret(reply["refreshToken"])})
+        return True
+
+    def _refresh_old_books(self, step, days):
+        """Have BookOrbit look up the library again that has waited longest; it goes on without this job.
+
+        Its queue only changes the database. The bulk refresh of new books would write the files again, and with a new
+        file KOReader loses the exact position, the bookmarks and the highlights.
+        """
+        status = self.api.get("/book-metadata-fetch/status")
+        if status["paused"]:
+            step.fault("old books: the automatic fetch is paused in BookOrbit, so new books get no details either")
+            return
+        if status["failed"]:
+            again = self.api.send("POST", "/book-metadata-fetch/retry-failed")["requeued"]
+            step.warn(f"old books: {again} lookups had failed and are tried again")
+            return
+        waiting = status["queued"] + status["processing"]
+        if waiting:
+            log(f"old books: {waiting} still waiting in BookOrbit")
+            return
+        limit = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(days=days)).isoformat()
+        rows = self.api.get("/book-metadata-fetch/config/libraries")
+        for row in sorted(rows, key=lambda row: row["lastRunAt"] or ""):
+            if (row["lastRunAt"] or "") > limit:
+                break
+            queued = self.api.send("POST", f"/book-metadata-fetch/run/{row['libraryId']}", {})["queued"]
+            if queued:
+                log(f"old books: {queued} of {row['libraryName']} are looked up again")
+                break
+
     def _refresh_new_books(self, step, days):
         """Refresh the books of the last days and follow the run until it ends or takes too long."""
         rule = {"type": "rule", "field": "addedAt", "operator": "withinLast", "value": days}
@@ -1276,12 +1466,11 @@ def run(desired, mode, send_secrets, refresh, wait_seconds):
             log("check after the changes: no differences")
             app.api.writes = True
         app.after(step)
+        if step.faults:
+            log(f"{len(step.faults)} warnings above need a hand, so this run counts as failed")
         return step.exit_code()
     finally:
-        try:
-            app.sign_out()
-        except Fail as error:
-            log(f"WARNING signing out failed: {error.message}")
+        app.sign_out()
 
 
 def main(argv=None):

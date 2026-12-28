@@ -12,6 +12,10 @@ metadata:
 data:
   apply_config.py: |
     {{- .Files.Get "files/books/apply_config.py" | nindent 4 }}
+  {{- if include "k8s-mediamanager.books.requestsEnabled" . }}
+  pass_requests.py: |
+    {{- .Files.Get "files/books/pass_requests.py" | nindent 4 }}
+  {{- end }}
 {{- end }}
 {{- range $app := $apps }}
 ---

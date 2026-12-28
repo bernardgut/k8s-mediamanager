@@ -17,6 +17,57 @@
 {{- regexFind "[0-9]+\\.[0-9]+\\.[0-9]+" $line -}}
 {{- end }}
 
+{{/* "true" when the requests of BookOrbit go to Bindery; refuses values with which they cannot. Accepts: the root context */}}
+{{- define "k8s-mediamanager.books.requestsEnabled" -}}
+{{- $v := .Values.bookRequests -}}
+{{- if ($v).enabled -}}
+{{- range $app := list "bindery" "bookorbit" -}}
+{{- if not (include "k8s-mediamanager.books.configEnabled" (dict "context" $ "app" $app)) -}}
+{{- fail (printf "bookRequests needs %s.enabled and %s.config.enabled: the settings job makes its account" $app $app) -}}
+{{- end -}}
+{{- $name := (index ($v.accounts | default dict) $app | default dict).username -}}
+{{- if not (and (kindIs "string" $name) $name) -}}
+{{- fail (printf "bookRequests.accounts.%s.username must be a text, in quotes if it looks like a number" $app) -}}
+{{- end -}}
+{{- if not (index ($v.existingSecretKeys | default dict) $app) -}}
+{{- fail (printf "bookRequests.existingSecretKeys.%s is empty" $app) -}}
+{{- end -}}
+{{- end -}}
+{{- if not $v.existingSecret -}}
+{{- fail "bookRequests needs bookRequests.existingSecret, the Secret with the passwords of its two accounts" -}}
+{{- end -}}
+{{- if not (and (kindIs "string" $v.library) (index (.Values.bookorbit.config.libraries | default dict) (toString $v.library))) -}}
+{{- fail (printf "bookRequests.library: bookorbit.config.libraries has no %v" $v.library) -}}
+{{- end -}}
+{{- if lt (int $v.intervalSeconds) 10 -}}
+{{- fail (printf "bookRequests.intervalSeconds is a number of seconds, 10 or more, got %v" $v.intervalSeconds) -}}
+{{- end -}}
+{{- if or (lt (int $v.perDay) 1) (gt (int $v.perDay) 10000) -}}
+{{- fail (printf "bookRequests.perDay is a number from 1 to 10000, got %v" $v.perDay) -}}
+{{- end -}}
+true
+{{- end -}}
+{{- end }}
+
+{{/* Reference to the file with the password of the requests account in .app, as JSON. Accepts: .context, .app */}}
+{{- define "k8s-mediamanager.books.requestsPassword" -}}
+{{- include "k8s-mediamanager.books.fileRef" (dict "name" "requests" "key" (index .context.Values.bookRequests.existingSecretKeys .app)) -}}
+{{- end }}
+
+{{/* Configuration of the helper that passes the requests on, as JSON. Accepts: the root context */}}
+{{- define "k8s-mediamanager.books.requestsConfig" -}}
+{{- $v := .Values.bookRequests -}}
+{{- $config := dict "library" $v.library "intervalSeconds" (int $v.intervalSeconds) -}}
+{{- range $app := list "bindery" "bookorbit" -}}
+{{- $path := ternary (trimSuffix "/" $.Values.bindery.ingress.path) "" (eq $app "bindery") -}}
+{{- $_ := set $config $app (dict
+  "url" (printf "http://%s-%s:%v%s" (include "k8s-mediamanager.fullname" $) $app (index $.Values $app).service.port $path)
+  "username" (index $v.accounts $app).username
+  "password" (include "k8s-mediamanager.books.requestsPassword" (dict "context" $ "app" $app) | fromJson)) -}}
+{{- end -}}
+{{- toJson $config -}}
+{{- end }}
+
 {{/* Secret with Prowlarr's API key: the one Prowlarr itself reads (prowlarr.auth), prowlarr.existingSecret, else the */}}
 {{/* one the chart renders from prowlarr.apiKey                                                                      */}}
 {{- define "k8s-mediamanager.prowlarr.apiKeySecretName" -}}
@@ -52,6 +103,9 @@
 {{- $names := values ($values.config.metadataSecretKeys | default dict) | compact -}}
 {{- if and $values.config.metadataSecret $names -}}
 {{- $out = append $out (dict "name" "metadata" "secret" $values.config.metadataSecret "keys" ($names | sortAlpha) "optional" true) -}}
+{{- end -}}
+{{- if include "k8s-mediamanager.books.requestsEnabled" .context -}}
+{{- $out = append $out (dict "name" "requests" "secret" $v.bookRequests.existingSecret "keys" (list (index $v.bookRequests.existingSecretKeys .app))) -}}
 {{- end -}}
 {{- toJson $out -}}
 {{- end }}
@@ -133,6 +187,11 @@ which also takes an earlier one away: Bindery knows -1 only for the ratio. */ -}
   "apiKey" (include "k8s-mediamanager.books.fileRef" (dict "name" "prowlarr" "key" (include "k8s-mediamanager.prowlarr.apiKeySecretKey" .)) | fromJson)
   "enabled" true "syncOnStartup" false) -}}
 {{- end -}}
+{{- if include "k8s-mediamanager.books.requestsEnabled" . -}}
+{{- $_ := set $state "settings" (mergeOverwrite (dict "requests.max_pending_per_user" $v.bookRequests.perDay) (deepCopy ($config.settings | default dict))) -}}
+{{- $_ = set $state "requests" (dict "username" $v.bookRequests.accounts.bindery.username
+  "password" (include "k8s-mediamanager.books.requestsPassword" (dict "context" . "app" "bindery") | fromJson)) -}}
+{{- end -}}
 {{- toJson $state -}}
 {{- end }}
 
@@ -147,7 +206,7 @@ which also takes an earlier one away: Bindery knows -1 only for the ratio. */ -}
 {{- $_ := set $state "admin" (dict "username" $config.adminUsername "name" "Administrator" "email" $config.adminEmail
   "password" (include "k8s-mediamanager.books.fileRef" (dict "name" "admin" "key" $v.existingSecretKeys.adminPassword) | fromJson)
   "setupToken" (include "k8s-mediamanager.books.fileRef" (dict "name" "admin" "key" $v.existingSecretKeys.setupToken) | fromJson)) -}}
-{{- range $key := list "appSettings" "apiKeys" "startingPermissions" "newUserLibraries" "metadata" "autoFetch" "dock" "refreshNewBooksDays" -}}
+{{- range $key := list "appSettings" "apiKeys" "startingPermissions" "newUserLibraries" "metadata" "autoFetch" "dock" "refreshNewBooksDays" "refreshAllBooksDays" -}}
 {{- if not (kindIs "invalid" (index $config $key)) }}{{ $_ := set $state $key (index $config $key) }}{{ end -}}
 {{- end -}}
 {{- $providers := deepCopy ($config.providers | default dict) -}}
@@ -188,6 +247,10 @@ which also takes an earlier one away: Bindery knows -1 only for the ratio. */ -}
 {{- end -}}
 {{- end -}}
 {{- $_ = set $state "libraries" $libraries -}}
+{{- if include "k8s-mediamanager.books.requestsEnabled" . -}}
+{{- $_ := set $state "requests" (mergeOverwrite (deepCopy .Values.bookRequests.accounts.bookorbit) (dict "library" .Values.bookRequests.library
+  "password" (include "k8s-mediamanager.books.requestsPassword" (dict "context" . "app" "bookorbit") | fromJson))) -}}
+{{- end -}}
 {{- toJson $state -}}
 {{- end }}
 

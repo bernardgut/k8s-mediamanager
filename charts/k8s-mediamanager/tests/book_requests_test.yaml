@@ -1,0 +1,387 @@
+# The helper that passes the requests of BookOrbit on to Bindery, its accounts and its network policies.
+suite: book requests
+templates:
+  - templates/book-requests/configmap.yaml
+  - templates/book-requests/deployment.yaml
+  - templates/books-config/configmaps.yaml
+  - templates/books-config/jobs.yaml
+  - templates/network-policies/bindery.cnp.yaml
+  - templates/network-policies/book-requests.cnp.yaml
+  - templates/network-policies/bookorbit.cnp.yaml
+  - templates/network-policies/books-config.cnp.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  bindery.enabled: true
+  bindery.existingSecret: bindery-login
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.database.podLabels: {io.kubernetes.pod.namespace: db, app: postgres}
+  bookorbit.config.enabled: true
+  bookRequests.enabled: true
+  bookRequests.existingSecret: my-book-requests
+tests:
+  - it: stays out by default
+    set:
+      bookRequests.enabled: false
+    asserts:
+      - hasDocuments:
+          count: 0
+        template: templates/book-requests/configmap.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/book-requests/deployment.yaml
+      - hasDocuments:
+          count: 0
+        template: templates/network-policies/book-requests.cnp.yaml
+      - notMatchRegex:
+          path: data["bindery.json"]
+          pattern: '"requests"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: &bindery-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bindery-config
+      - notMatchRegex:
+          path: data["bookorbit.json"]
+          pattern: '"requests"'
+        template: templates/books-config/configmaps.yaml
+        documentSelector: &bookorbit-state
+          path: metadata.name
+          value: kmm-k8s-mediamanager-bookorbit-config
+      - notExists:
+          path: data["pass_requests.py"]
+        template: templates/books-config/configmaps.yaml
+        documentSelector: &scripts
+          path: metadata.name
+          value: kmm-k8s-mediamanager-books-config-script
+  - it: runs one pod at a time from the image of the other jobs
+    template: templates/book-requests/deployment.yaml
+    set:
+      global.pythonImage.tag: 3.99-alpine
+    asserts:
+      - isKind:
+          of: Deployment
+      - equal:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-book-requests
+      - equal:
+          path: spec.strategy.type
+          value: Recreate
+      - equal:
+          path: spec.replicas
+          value: 1
+      - equal:
+          path: spec.selector.matchLabels.app
+          value: book-requests
+      - equal:
+          path: spec.template.metadata.labels.app
+          value: book-requests
+      - equal:
+          path: spec.template.spec.containers[0].image
+          value: docker.io/library/python:3.99-alpine
+      - equal:
+          path: spec.template.spec.containers[0].command
+          value: ["python3", "-I", "-B", "/scripts/pass_requests.py", "--config", "/config/config.json"]
+  - it: runs without privileges, without a token and on a read-only root filesystem
+    template: templates/book-requests/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.automountServiceAccountToken
+          value: false
+      - equal:
+          path: spec.template.spec.securityContext.runAsNonRoot
+          value: true
+      - equal:
+          path: spec.template.spec.containers[0].securityContext
+          value:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      - exists:
+          path: spec.template.spec.containers[0].resources.limits.memory
+      - exists:
+          path: spec.template.spec.containers[0].resources.requests.cpu
+      - lengthEqual:
+          path: spec.template.spec.containers
+          count: 1
+  - it: mounts the two passwords under the names of their keys, readable for the group only
+    template: templates/book-requests/deployment.yaml
+    set:
+      bookRequests.existingSecretKeys: {bindery: first, bookorbit: second}
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: passwords
+            secret:
+              secretName: my-book-requests
+              defaultMode: 288
+              items:
+                - {key: first, path: first}
+                - {key: second, path: second}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: passwords, mountPath: /secrets/requests, readOnly: true}
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"\$file": "/secrets/requests/first"[\s\S]+"\$file": "/secrets/requests/second"'
+        template: templates/book-requests/configmap.yaml
+  - it: watches the two files of the script
+    template: templates/book-requests/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.spec.containers[0].readinessProbe.exec.command
+          value: ["sh", "-c", "find /tmp/ready -mmin -20 | grep -q ."]
+      - equal:
+          path: spec.template.spec.containers[0].livenessProbe.exec.command
+          value: ["sh", "-c", "find /tmp/alive -mmin -60 | grep -q ."]
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: tmp, mountPath: /tmp}
+  - it: has a checksum of its scripts and settings, which changes with every edit of the scripts
+    template: templates/book-requests/deployment.yaml
+    asserts:
+      - equal:
+          path: spec.template.metadata.annotations["checksum/book-requests"]
+          value: &checksum 2b005a633659b8a4e591fd9c266f4d518b9dae89ec53c9d942a3bf3887ed46e3
+  - it: restarts for a changed setting
+    template: templates/book-requests/deployment.yaml
+    set:
+      bookRequests.library: Own Books
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/book-requests"]
+          value: *checksum
+  - it: restarts when a settings job starts to write
+    template: templates/book-requests/deployment.yaml
+    set:
+      bookorbit.config.mode: plan
+    asserts:
+      - notEqual:
+          path: spec.template.metadata.annotations["checksum/book-requests"]
+          value: *checksum
+  - it: names no secret value in its configuration
+    template: templates/book-requests/configmap.yaml
+    asserts:
+      - equal:
+          path: metadata.name
+          value: kmm-k8s-mediamanager-book-requests
+      - notMatchRegex:
+          path: data["config.json"]
+          pattern: fake-
+  - it: reaches each app through its Service, Bindery below its URL base
+    template: templates/book-requests/configmap.yaml
+    set:
+      bindery.service.port: 8788
+      bindery.ingress.path: /shelf/
+      bookorbit.service.port: 3001
+      bookRequests.accounts.bindery.username: from-bookorbit
+      bookRequests.accounts.bookorbit.username: to-bindery
+    asserts:
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"url": "http://kmm-k8s-mediamanager-bindery:8788/shelf",\s+"username": "from-bookorbit"'
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"url": "http://kmm-k8s-mediamanager-bookorbit:3001",\s+"username": "to-bindery"'
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"intervalSeconds": 60,\s+"library": "Books"'
+
+  - it: brings both scripts, because the helper uses the client of the settings job
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *scripts
+    asserts:
+      - matchRegex:
+          path: data["pass_requests.py"]
+          pattern: ^#!/usr/bin/env python3
+      - matchRegex:
+          path: data["apply_config.py"]
+          pattern: ^#!/usr/bin/env python3
+  - it: lets Bindery take a number of requests a day, which its own settings can overrule
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bookRequests.perDay: 7
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"requests.max_pending_per_user": 7'
+  - it: keeps the number of requests that the settings of Bindery name
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    set:
+      bindery.config.settings: {requests.max_pending_per_user: 9}
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: '"requests.max_pending_per_user": 9'
+  - it: has the settings job of Bindery make the requester
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bindery-state
+    asserts:
+      - matchRegex:
+          path: data["bindery.json"]
+          pattern: >-
+            "requests": \{\s+"password": \{\s+"\$file": "/secrets/requests/bindery_password"\s+\},\s+"username":
+            "bookorbit"\s+\}
+  - it: has the settings job of BookOrbit make the account and set the library
+    template: templates/books-config/configmaps.yaml
+    documentSelector: *bookorbit-state
+    asserts:
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: >-
+            "requests": \{\s+"email": "bindery@example.invalid",\s+"library": "Books",\s+"name":
+            "Bindery",\s+"password": \{\s+"\$file": "/secrets/requests/bookorbit_password"\s+\},\s+"username":
+            "bindery"\s+\}
+  - it: gives each settings job the password of its own app only
+    template: templates/books-config/jobs.yaml
+    asserts:
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-requests
+            secret:
+              secretName: my-book-requests
+              defaultMode: 288
+              items: [{key: bindery_password, path: bindery_password}]
+        documentSelector:
+          path: spec.template.metadata.labels.app
+          value: bindery-config
+      - contains:
+          path: spec.template.spec.volumes
+          content:
+            name: secret-requests
+            secret:
+              secretName: my-book-requests
+              defaultMode: 288
+              items: [{key: bookorbit_password, path: bookorbit_password}]
+        documentSelector:
+          path: spec.template.metadata.labels.app
+          value: bookorbit-config
+
+  - it: reaches the two apps only, and nobody reaches it
+    template: templates/network-policies/book-requests.cnp.yaml
+    asserts:
+      - hasDocuments:
+          count: 1
+      - isSubset:
+          path: spec
+          content:
+            endpointSelector: {matchLabels: {app: book-requests}}
+            ingressDeny:
+              - fromEndpoints: [{}]
+              - fromEntities: [ingress]
+            egress:
+              - toEndpoints: [{matchLabels: {app: bindery}}]
+                toPorts: [{ports: [{port: "8787", protocol: TCP}]}]
+              - toEndpoints: [{matchLabels: {app: bookorbit}}]
+                toPorts: [{ports: [{port: "3000", protocol: TCP}]}]
+            egressDeny:
+              - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [bindery, bookorbit]}]}]
+              - toEntities: [kube-apiserver]
+  - it: is admitted by Bindery
+    template: templates/network-policies/bindery.cnp.yaml
+    asserts:
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: book-requests}}]
+            toPorts: [{ports: [{port: "8787", protocol: TCP}]}]
+      - equal:
+          path: spec.ingressDeny
+          value:
+            - fromEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [bindery-config, book-requests]}
+  - it: is admitted by BookOrbit
+    template: templates/network-policies/bookorbit.cnp.yaml
+    documentIndex: 0
+    asserts:
+      - contains:
+          path: spec.ingress
+          content:
+            fromEndpoints: [{matchLabels: {app: book-requests}}]
+            toPorts: [{ports: [{port: "3000", protocol: TCP}]}]
+      - equal:
+          path: spec.ingressDeny
+          value:
+            - fromEndpoints:
+                - matchExpressions:
+                    - {key: app, operator: NotIn, values: [bookorbit-config, book-requests]}
+---
+# What the chart refuses, apart from the other templates, which would stop at the same fault first.
+suite: book requests that cannot work
+templates:
+  - templates/book-requests/deployment.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  bindery.enabled: true
+  bindery.existingSecret: bindery-login
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: bookorbit-login
+  bookorbit.database.podLabels: {io.kubernetes.pod.namespace: db, app: postgres}
+  bookorbit.config.enabled: true
+  bookRequests.enabled: true
+  bookRequests.existingSecret: my-book-requests
+tests:
+  - it: refuses to run without the job that makes its account in Bindery
+    set:
+      bindery.config.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests needs bindery.enabled and bindery.config.enabled"
+  - it: refuses to run without BookOrbit
+    set:
+      bookorbit.enabled: false
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests needs bookorbit.enabled and bookorbit.config.enabled"
+  - it: refuses to run without its Secret
+    set:
+      bookRequests.existingSecret: ""
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests needs bookRequests.existingSecret"
+  - it: refuses a library that nobody declares
+    set:
+      bookRequests.library: Bookz
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.library: bookorbit.config.libraries has no Bookz"
+  - it: refuses an interval with a unit, which would count as 0
+    set:
+      bookRequests.intervalSeconds: 5m
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.intervalSeconds is a number of seconds, 10 or more, got 5m"
+  - it: refuses a number of requests that Bindery does not take
+    set:
+      bookRequests.perDay: 0
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.perDay is a number from 1 to 10000, got 0"
+  - it: refuses an account name that is no text
+    set:
+      bookRequests.accounts.bookorbit.username: 20240
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.accounts.bookorbit.username must be a text"
+  - it: refuses an account without a name
+    set:
+      bookRequests.accounts.bindery: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.accounts.bindery.username must be a text"
+  - it: refuses an empty key of the Secret
+    set:
+      bookRequests.existingSecretKeys.bindery: null
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.existingSecretKeys.bindery is empty"

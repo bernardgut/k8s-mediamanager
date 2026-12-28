@@ -1,0 +1,38 @@
+{{- if include "k8s-mediamanager.books.requestsEnabled" . }}
+---
+### BOOK REQUESTS: no ingress, egress to bookorbit + bindery
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-book-requests
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "book-requests") | nindent 4 }}
+spec:
+  description: The helper holds the passwords of two accounts; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: book-requests
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    {{- range $app := list "bindery" "bookorbit" }}
+    - toEndpoints:
+        - matchLabels:
+            app: {{ $app }}
+      toPorts:
+        - ports:
+            - port: {{ (index $.Values $app).service.port | quote }}
+              protocol: TCP
+    {{- end }}
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [bindery, bookorbit]
+    - toEntities:
+        - kube-apiserver
+{{- end }}

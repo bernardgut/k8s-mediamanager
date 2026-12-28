@@ -9,6 +9,7 @@ metadata:
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "bindery") | nindent 4 }}
 spec:
+  revisionHistoryLimit: {{ .Values.global.revisionHistoryLimit }}
   {{- /* One SQLite file and an in-process scheduler: a second pod would corrupt the queue. */}}
   strategy:
     type: Recreate

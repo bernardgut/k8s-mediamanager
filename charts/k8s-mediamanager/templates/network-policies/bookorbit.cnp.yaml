@@ -5,7 +5,7 @@
 {{- if $provider.enabled }}{{ $addons = append $addons (printf "bookorbit-%s" $name) }}{{ end }}
 {{- end }}
 ---
-### BOOKORBIT: ingress from gateway + settings job, egress to its database + metadata add-ons + metadata APIs
+### BOOKORBIT: ingress from gateway + settings job + requests helper, egress to its database + metadata add-ons + metadata APIs
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -36,12 +36,21 @@ spec:
             - port: {{ $v.service.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- if include "k8s-mediamanager.books.requestsEnabled" . }}
+    - fromEndpoints:
+        - matchLabels:
+            app: book-requests
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- end }}
   ingressDeny:
     - fromEndpoints:
         - matchExpressions:
             - key: app
               operator: NotIn
-              values: [bookorbit-config]
+              values: [bookorbit-config{{ if include "k8s-mediamanager.books.requestsEnabled" . }}, book-requests{{ end }}]
   egress:
     {{- if not $v.database.podLabels }}
     {{- fail "bookorbit.database.podLabels is required: the network policy opens the database by the labels of its pods" }}

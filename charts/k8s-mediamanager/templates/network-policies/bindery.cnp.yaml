@@ -1,7 +1,7 @@
 {{- if (.Values.bindery).enabled }}
 {{- $v := .Values.bindery }}
 ---
-### BINDERY: ingress from gateway + settings job + Prometheus, egress to qbittorrent + prowlarr + metadata APIs
+### BINDERY: ingress from gateway + settings job + requests helper + Prometheus, egress to qbittorrent + prowlarr + metadata APIs
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -31,6 +31,15 @@ spec:
             - port: {{ $v.service.port | quote }}
               protocol: TCP
     {{- end }}
+    {{- if include "k8s-mediamanager.books.requestsEnabled" . }}
+    - fromEndpoints:
+        - matchLabels:
+            app: book-requests
+      toPorts:
+        - ports:
+            - port: {{ $v.service.port | quote }}
+              protocol: TCP
+    {{- end }}
     {{- /* WARNING: without labels the rule would admit every pod of the cluster. */}}
     {{- if and $v.metrics.enabled $v.metrics.scraperLabels }}
     - fromEndpoints:
@@ -49,7 +58,7 @@ spec:
         - matchExpressions:
             - key: app
               operator: NotIn
-              values: [bindery-config]
+              values: [bindery-config{{ if include "k8s-mediamanager.books.requestsEnabled" . }}, book-requests{{ end }}]
   egress:
     {{- if .Values.qbittorrent.enabled }}
     - toEndpoints:

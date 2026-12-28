@@ -1,0 +1,51 @@
+suite: all deployments
+templates:
+  - templates/*.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  qbittorrent.config.auth.password: test-only
+  bindery.enabled: true
+  bindery.existingSecret: my-bindery
+  bindery.config.enabled: true
+  bookorbit.enabled: true
+  bookorbit.existingSecret: my-bookorbit
+  bookorbit.database.host: db.example.com
+  bookorbit.database.existingSecret: my-bookorbit-db
+  bookorbit.database.podLabels: {io.kubernetes.pod.namespace: db, app: postgres}
+  bookorbit.config.enabled: true
+  bookRequests.enabled: true
+  bookRequests.existingSecret: my-book-requests
+  cleanuparr.enabled: true
+  tautulli.enabled: true
+  transmission.enabled: true
+tests:
+  - it: keeps few old ReplicaSets in every Deployment
+    templates: &deployments
+      - templates/bindery/deployment.yaml
+      - templates/book-requests/deployment.yaml
+      - templates/bookorbit/deployment.yaml
+      - templates/cleanuparr/deployment.yaml
+      - templates/lidarr/deployment.yaml
+      - templates/plex/deployment.yaml
+      - templates/prowlarr/deployment.yaml
+      - templates/qbittorrent/deployment.yaml
+      - templates/radarr/deployment.yaml
+      - templates/sonarr/deployment.yaml
+      - templates/tautulli/deployment.yaml
+      - templates/transmission/deployment.yaml
+    asserts:
+      - isKind: {of: Deployment}
+      - equal: {path: spec.revisionHistoryLimit, value: 2}
+  - it: keeps as many as the values say
+    templates: *deployments
+    set:
+      global.revisionHistoryLimit: 0
+    asserts:
+      - equal: {path: spec.revisionHistoryLimit, value: 0}
+  - it: keeps few of the metadata add-ons
+    template: templates/bookorbit/metadata-providers.yaml
+    documentSelector: {path: kind, value: Deployment, matchMany: true}
+    asserts:
+      - equal: {path: spec.revisionHistoryLimit, value: 2}

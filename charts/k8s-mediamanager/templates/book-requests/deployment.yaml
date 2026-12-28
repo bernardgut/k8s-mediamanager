@@ -1,0 +1,92 @@
+{{- if include "k8s-mediamanager.books.requestsEnabled" . }}
+{{- $v := .Values.bookRequests }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-book-requests
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "book-requests") | nindent 4 }}
+spec:
+  revisionHistoryLimit: {{ .Values.global.revisionHistoryLimit }}
+  {{- /* Two of them would hand in the same request twice. */}}
+  strategy:
+    type: Recreate
+  replicas: 1
+  selector:
+    matchLabels:
+      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "book-requests") | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "book-requests") | nindent 8 }}
+      annotations:
+        {{- /* The scripts and the configuration are read at start; a new password is read at the next sign-in. The
+        modes are part of it because the accounts come with the first run in mode apply. */}}
+        checksum/book-requests: {{ printf "%s\n%s\n%s\n%v %v" (include "k8s-mediamanager.books.requestsConfig" .) (.Files.Get "files/books/pass_requests.py") (.Files.Get "files/books/apply_config.py") .Values.bindery.config.mode .Values.bookorbit.config.mode | sha256sum }}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      {{- if .Values.serviceAccount.create }}
+      serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+      {{- end }}
+      securityContext:
+        {{- include "k8s-mediamanager.podSecurityContext" . | nindent 8 }}
+      containers:
+        - name: book-requests
+          image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
+          imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+          command: ["python3", "-I", "-B", "/scripts/pass_requests.py", "--config", "/config/config.json"]
+          securityContext:
+            {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 12 }}
+          {{- /* The script touches ready after each good look and alive all the time; it waits up to 15 min after a
+          failure. */}}
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "find /tmp/ready -mmin -20 | grep -q ."]
+            periodSeconds: 15
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "find /tmp/alive -mmin -60 | grep -q ."]
+            initialDelaySeconds: 60
+            periodSeconds: 300
+          resources:
+            {{- toYaml $v.resources | nindent 12 }}
+          volumeMounts:
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: config
+              mountPath: /config
+              readOnly: true
+            - name: passwords
+              mountPath: /secrets/requests
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+      volumes:
+        - name: scripts
+          configMap:
+            name: {{ include "k8s-mediamanager.fullname" . }}-books-config-script
+            defaultMode: 292
+        - name: config
+          configMap:
+            name: {{ include "k8s-mediamanager.fullname" . }}-book-requests
+            defaultMode: 292
+        {{- /* 288 = 0440: readable through fsGroup only. */}}
+        - name: passwords
+          secret:
+            secretName: {{ $v.existingSecret }}
+            defaultMode: 288
+            items:
+              {{- range $app := list "bindery" "bookorbit" }}
+              - key: {{ index $v.existingSecretKeys $app }}
+                path: {{ index $v.existingSecretKeys $app }}
+              {{- end }}
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Mi
+      {{- with $v.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

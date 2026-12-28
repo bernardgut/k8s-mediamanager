@@ -6,6 +6,7 @@ metadata:
   labels:
     {{- include "k8s-mediamanager.labels" (dict "context" . "component" "transmission") | nindent 4 }}
 spec:
+  revisionHistoryLimit: {{ .Values.global.revisionHistoryLimit }}
   strategy:
     type: Recreate
   replicas: 1

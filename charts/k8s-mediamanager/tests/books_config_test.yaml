@@ -29,7 +29,7 @@ tests:
           of: Job
       - equal:
           path: metadata.name
-          value: &bindery-run kmm-k8s-mediamanager-bindery-config-7ba3397e
+          value: &bindery-run kmm-k8s-mediamanager-bindery-config-4fabb058
   - it: keeps the run when only the version of the chart changes
     template: templates/books-config/jobs.yaml
     documentSelector: *bindery-job
@@ -714,12 +714,17 @@ tests:
         documentSelector: *bookorbit-state
       - matchRegex:
           path: data["bookorbit.json"]
-          pattern: '(?ms)^  "newUserLibraries".+^  "providers".+^  "refreshNewBooksDays".+^  "startingPermissions"'
+          pattern: '(?ms)^  "newUserLibraries".+^  "providers".+^  "refreshAllBooksDays"'
+        documentSelector: *bookorbit-state
+      - matchRegex:
+          path: data["bookorbit.json"]
+          pattern: '(?ms)^  "refreshNewBooksDays".+^  "startingPermissions"'
         documentSelector: *bookorbit-state
   - it: passes a false, a zero and an empty list on instead of dropping them
     template: templates/books-config/configmaps.yaml
     set:
       bindery.config.settings: {autoGrab.enabled: false}
+      bookorbit.config.refreshAllBooksDays: 0
       bookorbit.config.refreshNewBooksDays: 0
       bookorbit.config.startingPermissions: []
     asserts:
@@ -729,7 +734,7 @@ tests:
         documentSelector: *bindery-state
       - matchRegex:
           path: data["bookorbit.json"]
-          pattern: '"refreshNewBooksDays": 0'
+          pattern: '"refreshAllBooksDays": 0,\s+"refreshNewBooksDays": 0'
         documentSelector: *bookorbit-state
       - matchRegex:
           path: data["bookorbit.json"]

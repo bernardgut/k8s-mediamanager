@@ -27,13 +27,15 @@ global:
     pullPolicy: IfNotPresent
   # Bump after changing a credential in its Secret: pods that read Secrets at start only roll on this.
   credentialsRevision: "0"
+  # Old ReplicaSets that each Deployment keeps for a rollback. They also keep what was in the pod template then.
+  revisionHistoryLimit: 2
   # PrometheusRules with the *arr health alerts, which need exportarr metrics, those of the book apps, which need
   # Bindery's metrics and kube-state-metrics, and the one of arr-sync, which needs kube-state-metrics; all need the
   # prometheus-operator CRDs.
   prometheusRule:
     enabled: false
     labels: {}
-    # More labels for the alerts about daily jobs, e.g. for a route that repeats them once a day.
+    # More labels for the alerts that look at a whole day, e.g. for a route that repeats them once a day.
     dailyAlertLabels: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -238,6 +240,8 @@ prowlarr:
   existingSecretKeys:
     apiKey: api_key
   instanceName: Prowlarr
+  # trace, debug, info, warn, error or fatal.
+  logLevel: info
 
   image:
     repository: ghcr.io/home-operations/prowlarr
@@ -315,6 +319,8 @@ radarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
   instanceName: Radarr
+  # trace, debug, info, warn, error or fatal.
+  logLevel: info
 
   image:
     repository: ghcr.io/home-operations/radarr
@@ -392,6 +398,8 @@ sonarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
   instanceName: Sonarr
+  # trace, debug, info, warn, error or fatal.
+  logLevel: info
 
   image:
     repository: ghcr.io/home-operations/sonarr
@@ -469,6 +477,8 @@ lidarr:
   enabled: true
   apiKey: "CHANGEME-generate-a-random-32char-hex-key"
   instanceName: Lidarr
+  # trace, debug, info, warn, error or fatal.
+  logLevel: info
   # Secret with the API key (32 hex characters), used instead of apiKey. Key, login page, port and URL base then come from
   # the environment, no ConfigMap holds the key, and nobody can log in until arrSync or the API creates the user.
   auth:
@@ -560,7 +570,7 @@ bindery:
   image:
     repository: ghcr.io/vavallee/bindery
     # config is written for this version (README "Upgrading Bindery and BookOrbit").
-    tag: "1.57.0@sha256:6f07142bec247e27bcbfb764e3f10068f13ba80a879791e3119550e062fd247a"
+    tag: "1.58.0@sha256:9a8f4744afb360dc1702db8fba144fde5251b045eb216e4588cad94ed608f6ca"
     pullPolicy: IfNotPresent
 
   service:
@@ -662,6 +672,9 @@ bindery:
       # What following an author fetches: future, latest, all or none; the Add dialog can choose otherwise.
       # WARNING: all wants every book of the author at once, in both formats, in the queue the other apps share.
       author.default_monitor_mode: future
+      # Follows a new author whose book comes in alone, but none of their other books. WARNING: without it such a book is
+      # searched only once.
+      author.monitor_on_book_add: true
       default.media_type: both
       import.mode: hardlink
       # Refuses, and never grabs again, a file whose title and author are those of another book.
@@ -719,7 +732,7 @@ bookorbit:
   image:
     repository: ghcr.io/bookorbit/bookorbit
     # config is written for this version. WARNING: migrations only go forward; dump the database before a bump.
-    tag: "3.13.0@sha256:35efa51e56a50dc37df2d864da497395f3900cf8dd747ce8d8dc12e721b3d898"
+    tag: "3.14.0@sha256:7311c33f36776d505b85e865b7a79e34590bfc9bdba1c02e2b87ee817ea067e4"
     pullPolicy: IfNotPresent
 
   service:
@@ -885,6 +898,9 @@ bookorbit:
       comicvine: comicvine_api_key
     # The daily run refreshes the metadata of books added in the last days and writes it into their files; 0: never.
     refreshNewBooksDays: 2
+    # It also has the books of one library a day looked up again, each library after this many days; 0: never. That
+    # fills gaps, adds genres and renews ratings in BookOrbit, and leaves the files alone.
+    refreshAllBooksDays: 90
 
     appSettings:
       allow_registration: false
@@ -929,6 +945,11 @@ bookorbit:
     autoFetch:
       enabled: true
       triggerOnImport: true
+      # Which books of a library a later lookup takes: below 100 means all, a lower number only the incomplete ones.
+      conditions:
+        scoreThreshold: {enabled: true, threshold: 100}
+        missingFields: {enabled: false, fields: []}
+        neverFetched: {enabled: true}
 
     # Fields every library starts from; its own win.
     libraryDefaults:
@@ -979,6 +1000,8 @@ bookorbit:
         displayOrder: 1
         folders: [/library/own-books]
         organizationMode: book_per_folder
+        # A metadata.opf beside the book, as Calibre writes it, knows more than what many PDFs say about themselves.
+        metadataPrecedence: [opfFile, embedded, regex]
         watch: false
         autoScanCronExpression: "*/15 * * * *"
         fileNamingPattern: "<{authors:first}|Unknown Author>/<{title}|{originalFilename}>< ({year})>/{originalFilename}"
@@ -1039,6 +1062,41 @@ bookorbit:
       limits:
         cpu: "500m"
         memory: "128Mi"
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Book requests (a small helper that passes what people request in BookOrbit on to Bindery; disabled by default)
+# See README "Books: requests".
+# ──────────────────────────────────────────────────────────────────────────────
+bookRequests:
+  # Needs bindery.config and bookorbit.config, whose jobs create the two accounts.
+  enabled: false
+
+  # Secret with the passwords of the accounts; BookOrbit wants 8 characters or more with a digit, a capital and a small
+  # letter.
+  existingSecret: ""
+  existingSecretKeys:
+    bindery: bindery_password
+    bookorbit: bookorbit_password
+  # The account in Bindery can only search and request. WARNING: the one in BookOrbit answers everybody's requests,
+  # reads the library and could upload files through a request. Its name stands beside the notes that people read.
+  accounts:
+    bindery: {username: bookorbit}
+    bookorbit: {username: bindery, name: Bindery, email: bindery@example.invalid}
+
+  # The library that Bindery fills. Requests for another one wait for a person.
+  library: Books
+  intervalSeconds: 60
+  # How many requests Bindery takes per day (UTC) without an administrator, 1 to 10000.
+  perDay: 100
+
+  resources:
+    requests:
+      cpu: "5m"
+      memory: "32Mi"
+    limits:
+      cpu: "200m"
+      memory: "96Mi"
+  nodeSelector: {}
 
 # ──────────────────────────────────────────────────────────────────────────────
 # arr-sync (daily job: keeps the declared settings, checks the music library, saves the wish list; off by default)

@@ -190,6 +190,24 @@ Their other settings are made on their own pages and live in their config volume
 [qBittorrent](#qbittorrent-managed-configuration), [Cleanuparr](#cleanuparr-settings-as-code),
 [Bindery and BookOrbit](#books-settings-as-code), and Lidarr with the Plex music library through [arr-sync](#arr-sync).
 
+A few values work the same way in several apps:
+
+- `<app>.logLevel` of Sonarr, Radarr, Prowlarr and Lidarr, by default `info`. `debug` and `trace` log every request.
+- `<app>.extraEnv`: more environment variables, written as in a pod. The \*arr apps read what stands in their
+  `config.xml` from such variables too, for example `SONARR__LOG__LEVEL`.
+- `<app>.extraVolumes` and `<app>.extraVolumeMounts`: the names `tmp`, and in Plex also `run` and `plex-transcode`, are
+  taken.
+- `plex.transcode`: a scratch volume at `/transcode`. Choose this folder in Plex under *Transcoder*, or Plex writes into
+  its config volume. With `medium: Memory` it counts towards Plex's memory limit; a pod that exceeds `sizeLimit` is
+  evicted.
+- `prowlarr.flaresolverr`: a second container that opens pages behind Cloudflare's check for Prowlarr. Add it there
+  under *Indexers* as a proxy with the address `http://localhost:8191` and a tag, and give the tag to the indexers that
+  need it. Without such an indexer, switch it off: it holds a browser.
+- `qbittorrent.service.peer` of type `LoadBalancer` keeps the peers' own addresses (`externalTrafficPolicy: Local`), so
+  only the node that runs qBittorrent answers for it.
+- `global.revisionHistoryLimit`: how many old ReplicaSets each Deployment keeps, by default 2. An old ReplicaSet also
+  keeps what was in the pod template then, for example a key.
+
 ## Plex: secure connections
 
 TLS terminates at the Gateway (HTTPRoute); the gateway→pod hop and the kubelet
@@ -413,6 +431,23 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.14.0:
+
+- Bindery 1.58.0 and BookOrbit 3.14.0 change their databases for good. Before the upgrade, stop both apps, dump
+  BookOrbit's database and snapshot both volumes ([how](#upgrading-bindery-and-bookorbit)). BookOrbit 3.13.0 and older
+  can spoil the text of a PDF when they write metadata into it; 3.14.0 no longer does, but does not mend such files.
+- The settings jobs of both apps now fail when something is broken that no setting can mend: an add-on that does not
+  answer, a download client whose categories or paths are wrong, a token that Hardcover rejects. They still write
+  everything else.
+- A single book added in Bindery is now searched again until it is found (`author.monitor_on_book_add`). For authors who
+  are there already, see [below](#books-audiobooks-and-comics).
+- BookOrbit's daily run also has older books looked up again (`bookorbit.config.refreshAllBooksDays`). Lock what must
+  stay.
+- In *Own Books*, a `metadata.opf` beside a book now wins over what the file says about itself.
+- Each Deployment keeps two old ReplicaSets instead of ten (`global.revisionHistoryLimit`). `helm rollback` does not
+  need them.
+- With `global.prometheusRule.enabled` there is a new alert, `KmmRestarts`.
+
 ## Books, audiobooks and comics
 
 Two apps, both disabled by default. Each also works without the other:
@@ -430,14 +465,19 @@ The way of a book:
 1. You add a book or follow an author in Bindery. Following fetches only books still to be published
    (`author.default_monitor_mode: future`); the Add dialog offers more.
 2. Every 12 hours, or at once with *Automatic search* on the book's page, Bindery searches the indexers of this
-   chart's Prowlarr and hands the best release to qBittorrent, in the category `books` or `audiobooks`.
+   chart's Prowlarr and hands the best release to qBittorrent, in the category `books` or `audiobooks`. That holds for
+   a single book too, because Bindery then follows its author without fetching anything else
+   (`author.monitor_on_book_add`). **Warning:** it searches only once for a book whose author Bindery already had
+   without following them, as after an upgrade from a chart without that setting. Set such an author to monitored, and
+   *Monitor newly discovered books* to *Don't add them*.
 3. When the download is complete and holds the right book, Bindery hardlinks it to
    `media/books/<Author>/<Title (Year)>/`. The ebook and the audiobook of a title share that folder.
 4. BookOrbit finds the book within 15 minutes and looks up what the file does not say about itself. The next daily
    run of the settings job looks it up again and writes the metadata into the file (EPUB, PDF, CBZ and CB7, not audio).
 5. After 7 days of seeding qBittorrent deletes the download. The library keeps the book.
 
-Bindery does not fetch comics: add those, and books you already have, [by hand](#adding-files-by-hand).
+Bindery does not fetch comics: add those, and books you already have, [by hand](#adding-files-by-hand). With
+[`bookRequests`](#books-requests), people can also ask for a book in BookOrbit instead of adding it in Bindery.
 
 ### What must exist first
 
@@ -490,6 +530,7 @@ SELECT lower('É') = 'é';
 | | `setup_token` | any text. BookOrbit does not start without it, and only an empty instance asks for it |
 | | `admin_password` | 8 characters or more, with a digit, a capital and a small letter |
 | `bookorbit.database.existingSecret` | `password` | the password of the database role |
+| `bookRequests.existingSecret` | `bindery_password`, `bookorbit_password` | only for [requests](#books-requests): 8 characters or more, the second with a digit, a capital and a small letter |
 | `prowlarr.existingSecret` | `api_key` | the API key Prowlarr uses. Leave the value empty if `prowlarr.auth.existingSecret` is set, because that Secret then counts here too, or if `prowlarr.apiKey` is set: the chart then renders this Secret itself |
 | `bindery.config.metadataSecret`, `bookorbit.config.metadataSecret` | `hardcover_token`, `google_books_api_key`; BookOrbit also `comicvine_api_key` | optional, and one Secret can serve both. A source without its key stays off. The Hardcover token needs the permissions `read:catalog` and `read:me:content`; without the second, BookOrbit refuses it |
 
@@ -575,7 +616,7 @@ leave out `dataVolumes`, `bindery.dataVolume` and `bookorbit.mediaSubPaths`.
    apps:
 
    ```
-   bookorbit 3.13.0, mode plan
+   bookorbit 3.14.0, mode plan
    empty instance: create the admin account admin
    plan only: an empty instance has nothing to compare; apply creates everything
    ```
@@ -594,12 +635,12 @@ leave out `dataVolumes`, `bindery.dataVolume` and `bookorbit.mediaSubPaths`.
    that. `bookorbit.config.startingPermissions` and `newUserLibraries` preset the form. The link on which the person
    sets a password is valid for 15 minutes unless you raise *Invitation link lifetime*.
 
-Do not give people the rights to edit metadata or to upload, merge or delete books. *Write & Rename* and *Move to
-library* rename and move files even though renaming is off, and Bindery then loses track of them. Deleting is final:
-neither app has a recycle bin.
+Do not give people the rights to edit metadata or to upload, merge or delete books. *Write to File & Rename* and
+*Move to library* rename and move files even though renaming is off, and Bindery then loses track of them. Deleting is
+final: neither app has a recycle bin.
 
 To start carefully, set `autoGrab.enabled: false` under `bindery.config.settings`: Bindery then downloads only what you
-pick yourself.
+pick yourself, also for a [request](#books-requests).
 
 With `config.enabled: false` the UI owns the settings. **Warning:** the first visitor of an empty Bindery then becomes
 its administrator. With the settings job on, the route does not forward the setup call.
@@ -628,6 +669,72 @@ in only after it, so that they get the metadata rules of their library.
 - Never put a file into `media/books`. Bindery does not know it, adds its own copy beside it, and can delete it together
   with the folder when you delete the title.
 
+### Books: requests
+
+With `bookRequests.enabled`, people ask for a book in BookOrbit and Bindery fetches it. A small helper
+(`files/books/pass_requests.py`, Python standard library, in `global.pythonImage`) connects the two and looks at the
+requests every minute:
+
+1. Somebody opens *Requests*, *Request a book* in BookOrbit, picks a search result, and asks for the ebook, the
+   audiobook or both.
+2. The helper finds the same book in Bindery, by its Open Library id, by title and author, or by its ISBN, and hands it
+   in there. Bindery adds the book, searches at once and then like for [any other book](#books-audiobooks-and-comics),
+   and fetches nothing else of the author. The request is approved with the note *Looking for "Dune" by Frank Herbert.*
+3. When Bindery has filed the book and BookOrbit has found it, the helper closes the request with the book, and the
+   person gets a notice. That takes up to 20 minutes after the download.
+
+If no book fits clearly, the helper turns the request down, and the notice names the closest titles. It does not leave
+such a request open, because BookOrbit takes no second one for the same book while the first is.
+
+```yaml
+bookRequests:
+  enabled: true
+  existingSecret: my-book-requests
+```
+
+```sh
+kubectl create secret generic my-book-requests -n <namespace> \
+  --from-file=bindery_password=<(openssl rand -hex 24) \
+  --from-file=bookorbit_password=<(printf Aa1; openssl rand -hex 24)
+```
+
+- **What it needs.** Both settings jobs in `mode: apply`: they create its two accounts, point the requests of BookOrbit
+  at `bookRequests.library`, and keep BookOrbit from downloading by itself. `autoGrab.enabled` must be true in Bindery,
+  or a request only puts the book on the list of wanted books.
+- **Who may request.** People need the right *Request books*, which you give them on their page under *Settings*,
+  *Users*. Whoever has it can start downloads. For new accounts, your list replaces the default one:
+  `startingPermissions: [library_download, koreader_sync, notification_access, book_request_access]` under
+  `bookorbit.config`. Without `notification_access` people read the answer only on the request itself. Nobody needs
+  *Auto-approve requests* or *Download books directly*.
+- **What people see.** BookOrbit goes on saying that no search sources are set up, because it knows only its own. For a
+  book that is not in English, choose its language under *Request language*, or Bindery accepts English releases only.
+  Open Library, Bindery's main source, often lacks the title of a translation; a request for it is then turned down.
+  Bindery cannot search for a narrator that somebody asks for, and the note on the request says so.
+- **Requests of an administrator** are approved by BookOrbit itself. The helper passes them on, but cannot turn them
+  down, so ask with an account of your own.
+- **Requests for another library** wait for a person, and so do those that Bindery does not approve by itself: more than
+  `bookRequests.perDay` a day, a book you have excluded there, or a format that is missing of a book which is there in
+  another language. The log of the helper names them; approve or decline them on the *Requests* page of Bindery. If
+  Bindery answers that the book is already in the library, it takes two titles for one book: close the request in
+  BookOrbit with *Close this request...*, *Mark fulfilled*, or add the book by hand.
+- **Cancelling** a request does not stop Bindery. Delete the book there if you do not want it any more.
+- **What its accounts can do.** In Bindery it is a *requester*: it can search and make requests, nothing else. In
+  BookOrbit it can answer everybody's requests and read the one library. It can neither edit nor delete books, but
+  through a request it could upload files, so treat its password like that of an administrator.
+
+The pod is ready while its last good look is less than 20 minutes old, so not before both settings jobs have run in
+`mode: apply`. `kubectl logs deployment/<fullname>-book-requests -n <namespace>` shows a line for each request it passes
+on, turns down or closes, and once a day a `WARNING` for one whose book is missing in one of the two apps, or for which
+Bindery does not search any more. The helper recognises a book by the folder Bindery makes for it, so keep Bindery's
+names for folders as they are.
+
+To rename the account in BookOrbit, change its name in the values and delete the old account: BookOrbit cannot rename it.
+
+To switch it off, take the right *Request books* away from people, close or cancel the open requests, set
+`bookRequests.enabled: false`, and delete the two accounts, which the chart leaves alone. For the account in Bindery
+choose *Keep the library* with the administrator as *New owner*: *Delete the library too* would delete its authors and
+books.
+
 ### Seeding and space
 
 - `bindery.shareLimits` ends the torrents in `books` and `audiobooks`. At the first limit reached, by default 7 days of
@@ -649,10 +756,11 @@ of these pods therefore also carry deny rules:
 
 | Pod | Accepts connections from | Connects to |
 |---|---|---|
-| Bindery | the gateway, its settings job, Prometheus in another namespace (`bindery.metrics.scraperLabels`) | qBittorrent, Prowlarr, `bindery.networkPolicy.egressFQDNs` |
-| BookOrbit | the gateway, its settings job | the database, its add-ons, `bookorbit.networkPolicy.egressFQDNs` |
+| Bindery | the gateway, its settings job, the requests helper, Prometheus in another namespace (`bindery.metrics.scraperLabels`) | qBittorrent, Prowlarr, `bindery.networkPolicy.egressFQDNs` |
+| BookOrbit | the gateway, its settings job, the requests helper | the database, its add-ons, `bookorbit.networkPolicy.egressFQDNs` |
 | metadata add-on | BookOrbit | `bookorbit.metadataProviders.<name>.egressFQDNs` |
 | settings job | nobody | its app |
+| requests helper | nobody | Bindery, BookOrbit |
 
 `egressFQDNs` lists Cilium `toFQDNs` selectors for port 443. Your list replaces the default one, so copy the defaults
 from `values.yaml` before you add a host. A missing host only stops what comes from it:
@@ -684,7 +792,11 @@ are the only source of truth: a change made in the UI lasts until the next run.
   `mode: apply` writes the differences and compares once more. A `WARNING` names what needs you, `FAILED` the step that
   did not work. The steps are independent: the others still run, and nothing is rolled back.
 - **What BookOrbit's daily run adds.** It refreshes the metadata of the books added in the last
-  `bookorbit.config.refreshNewBooksDays` days and writes it into their files.
+  `bookorbit.config.refreshNewBooksDays` days and writes it into their files. Then it has BookOrbit look up the books of
+  one library again, the one that has waited longest and more than `refreshAllBooksDays` days. That fills gaps, adds genres
+  and renews ratings, but changes no title, author, text or cover that is there, and no file: with a new file, KOReader
+  would lose the exact position, bookmarks and highlights. To protect a field, for example genres you have removed, lock it
+  in BookOrbit.
 - **What each run of Bindery adds.** It clears finished downloads that can never be imported
   (`bindery.config.clearRefused`): fakes without a book in them, archives, and what Bindery refused as a wrong book,
   format or language. The release is blocked for that title, the torrent goes with its files, and Bindery's next search
@@ -694,7 +806,7 @@ are the only source of truth: a change made in the UI lasts until the next run.
   download that waits for its check in qBittorrent looks the same: that one also loses its torrent and its release, but
   its files stay in `downloads/`.
 - **What it never touches.** Authors, the files of good downloads, reading data, collections and accounts, except for
-  the admin account of an empty instance. What the values do not list stays, and an unlisted library, metadata add-on,
+  the admin account of an empty instance and the two accounts of [`bookRequests`](#books-requests). What the values do not list stays, and an unlisted library, metadata add-on,
   download client, Prowlarr connection or Bindery account is named in a `WARNING`. There are three exceptions: a listed
   library without `metadata` goes back to the general metadata rules, the sign-in of Bindery is always switched on, and
   the sync with Prowlarr drops the indexers Prowlarr no longer offers.
@@ -738,6 +850,7 @@ run.
 | Prowlarr | with `prowlarr.auth.existingSecret` nothing, Prowlarr reads the new key from the Secret; otherwise first change it in Prowlarr, and also in `prowlarr.apiKey` if that is set |
 | metadata keys | nothing. Bindery keeps one that you only take out of the Secret, with a `WARNING` in the log: remove it in Bindery too |
 | `jwt_secret`, `setup_token` | nothing |
+| the two passwords of `bookRequests` | nothing, and no new revision: the next daily run sets them in both apps |
 
 **Settings that need more than the job.** `search.interval`, `library.scan_interval` and `hardcover.sync_interval`
 apply when Bindery restarts: the log says so, and `kubectl rollout restart deployment/<fullname>-bindery` does it. A new
@@ -790,9 +903,14 @@ Database migrations only go forward, so a rollback needs the data from before th
      `invalid Prowlarr API key`; for `clearRefused` the routes `/queue` and `/history` and the texts in `WORTHLESS`,
      `REFUSED`, `GAVE_UP` and `HIDDEN`. `METADATA_PROFILE` holds the values of a new installation.
    - BookOrbit: `/app-settings` and the routes below it; `/metadata-preferences`, whose fields and providers are in
-     `FIELDS`, `MERGE` and `NEEDS_KEY`; `/metadata-http-providers`, `/book-metadata-fetch/config`, `/libraries`,
+     `FIELDS`, `MERGE` and `NEEDS_KEY`; `/metadata-http-providers`, `/book-metadata-fetch` with the routes below it, `/libraries`,
      `/book-dock`, `/path/listing`, `/app-info` and `/books/bulk-refresh-metadata`; the sign-in under `/auth`; the
      permissions in `IMPLIED`; the error codes `LIBRARY_BUSY`, `ACCOUNT_LOCKED` and `METADATA_PROVIDER_UNREACHABLE`.
+   - With `bookRequests`, also what both scripts call for it. Bindery: `/auth/users` and the routes below it, the role
+     `requester`, `/auth/csrf`, `/search/book`, `/book/lookup`, `/requests` and the routes below it, the words
+     `declined` and `waiting` in its refusals, and the names of its folders. BookOrbit: `/users` and the routes below
+     it, `/auth/reset-password`, `/auth/refresh`, `/admin/book-request-automation`, `/admin/book-requests`, the filter
+     of `/libraries/<id>/books`, `folderPath` of `/books/<id>`, and the fields of a request, `narrator` among them.
 3. Adapt the script and `values.yaml`, and the fakes in `tests/books/fake_apps.py` to the new answers. Change
    `SUPPORTED_BINDERY` or `SUPPORTED_BOOKORBIT`, the `VERSION` of the fake, and the image tag with its digest together.
    Then run `python3 -B -m unittest discover -s tests/books` and `helm unittest charts/k8s-mediamanager`. The latter
@@ -1295,8 +1413,9 @@ scrapes of `/metrics` query the \*arr API.
 `global.prometheusRule.enabled` adds the `KmmArrHealth` alert (severity warning): an
 \*arr app has reported a download-client, indexer, root-folder, recycling-bin, remote-path-mapping
 or import-mechanism error for 30 minutes. It reads exportarr's `*_system_health_issues`,
-so enable `metrics` on every app it should cover. With `arrSync.enabled` it also adds
-`KmmArrSyncStale` (see [arr-sync](#arr-sync)). For Bindery and BookOrbit it adds these,
+so enable `metrics` on every app it should cover. `KmmRestarts` names a container of the release that has restarted more
+than three times within a day, for example because it is killed for its memory; it needs kube-state-metrics. With
+`arrSync.enabled` there is also `KmmArrSyncStale` (see [arr-sync](#arr-sync)). For Bindery and BookOrbit these are added,
 all with severity warning:
 
 | Alert | Fires when | Needs |
