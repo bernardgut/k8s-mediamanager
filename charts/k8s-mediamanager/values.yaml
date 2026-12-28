@@ -632,6 +632,7 @@ bindery:
       - matchName: covers.openlibrary.org
       - matchName: archive.org
       - matchPattern: "*.us.archive.org"
+      - matchPattern: "*.ca.archive.org"
       - matchName: api.audnex.us
       - matchName: api.audible.com
       - matchName: m.media-amazon.com
@@ -825,6 +826,7 @@ bookorbit:
       - matchName: covers.openlibrary.org
       - matchName: archive.org
       - matchPattern: "*.us.archive.org"
+      - matchPattern: "*.ca.archive.org"
       - matchName: itunes.apple.com
       - matchPattern: "*.mzstatic.com"
       - matchName: api.audible.com
@@ -987,7 +989,9 @@ bookorbit:
         organizationMode: book_per_folder
         watch: false
         autoScanCronExpression: "*/15 * * * *"
-        # Author, title and year from Bindery's folders: <Author>/<Title (Year)>/<file>.
+        # Author, title and year from Bindery's folders, <Author>/<Title (Year)>/<file>, and the rest from the file:
+        # many files name a wrong author or title.
+        metadataPrecedence: [regex, embedded, opfFile]
         regexMetadata:
           rules:
             - pattern: '^(?<author>[^/]+)/(?<title>[^/]+?)(?:\s*\((?:(?<publishedYear>\d{4})|)\))?(?:/.+)$'
@@ -1096,6 +1100,55 @@ bookRequests:
     limits:
       cpu: "200m"
       memory: "96Mi"
+  nodeSelector: {}
+
+# ──────────────────────────────────────────────────────────────────────────────
+# Manga (job a few times a day: looks for new volumes of the series below; disabled by default)
+# See README "Manga".
+# ──────────────────────────────────────────────────────────────────────────────
+manga:
+  enabled: false
+  # plan only writes to the log what apply would do.
+  mode: apply
+  schedule: "25 */6 * * *"
+  suspend: false
+
+  # The series to follow. The name is the folder in the library and the name in the titles of the releases, apart from
+  # capitals and punctuation. The site searches for the words as they stand here, so accents and apostrophes count:
+  #   - name: "Frieren: Beyond Journey's End"
+  #     from: 15                       # first volume to fetch; by default 1
+  #   - name: Attack on Titan
+  #     names: [Shingeki no Kyojin]    # what releases may call it too
+  #     search: Shingeki no Kyojin     # words to search for; by default the name
+  #   - name: Gantz
+  #     edition: Omnibus Edition       # only this edition; without it, titles that name one are left out
+  series: []
+
+  # The site whose feed is searched: Nyaa.si, or a copy of it with the same feed.
+  url: https://nyaa.si
+  minSeeders: 3
+  # A download that has stood still for so many days makes room for another release, if there is one.
+  giveUpDays: 3
+  # How long a run waits for its downloads; the next run files what arrives later.
+  waitMinutes: 30
+
+  # Volume and folder of the library, which BookOrbit must show too. The mount holds the downloads as well, for hardlinks.
+  dataVolume: ""
+  dataMountPath: /data
+  libraryPath: media/comics/manga
+  # Ends the torrents in the category manga-job with their files, no sooner than a day; the library keeps its hardlinks.
+  shareLimits:
+    ratio: -1
+    seedingMinutes: 10080
+    inactiveSeedingMinutes: 10080
+
+  resources:
+    requests:
+      cpu: "10m"
+      memory: "32Mi"
+    limits:
+      cpu: "500m"
+      memory: "128Mi"
   nodeSelector: {}
 
 # ──────────────────────────────────────────────────────────────────────────────

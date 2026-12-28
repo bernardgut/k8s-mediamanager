@@ -1,0 +1,84 @@
+{{- if include "k8s-mediamanager.manga.enabled" . }}
+{{- $v := .Values.manga }}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.dataVolume "where" "manga.dataVolume") }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8s-mediamanager.manga.name" . }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "manga") | nindent 4 }}
+spec:
+  schedule: {{ $v.schedule | quote }}
+  timeZone: {{ .Values.global.timezone | quote }}
+  {{- /* Without a series there is nothing to do. */}}
+  suspend: {{ or $v.suspend (not $v.series) }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      {{- /* The searches come on top of the wait for the downloads. */}}
+      activeDeadlineSeconds: {{ add 3600 (mul 60 (int $v.waitMinutes)) }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          {{- /* Without the release labels: tools that wait for the release's pods would wait for a failed run too. */}}
+          labels:
+            app: manga
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- if .Values.serviceAccount.create }}
+          serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+          {{- end }}
+          securityContext:
+            {{- include "k8s-mediamanager.podSecurityContext" . | nindent 12 }}
+          # The volume may be ReadWriteOnce, which only pods on one node can share; qBittorrent always mounts it.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "qbittorrent") | nindent 22 }}
+          containers:
+            - name: manga
+              image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
+              imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+              command: ["python3", "-I", "-B", "/config/fetch_manga.py", "--config", "/config/config.json"]
+              securityContext:
+                {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 16 }}
+              resources:
+                {{- toYaml $v.resources | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: qbittorrent
+                  mountPath: /secrets/qbittorrent
+                  readOnly: true
+                {{- /* The whole volume in one mount: a link cannot lead from one mount into another. */}}
+                - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" . "volume" $v.dataVolume "where" "manga.dataVolume") }}
+                  mountPath: {{ $v.dataMountPath | quote }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "k8s-mediamanager.manga.name" . }}
+                defaultMode: 292
+            {{- /* 288 = 0440: readable through fsGroup only. */}}
+            - name: qbittorrent
+              secret:
+                secretName: {{ include "k8s-mediamanager.qbittorrent.authSecretName" . }}
+                defaultMode: 288
+                items:
+                  - key: {{ include "k8s-mediamanager.qbittorrent.authPasswordKey" . }}
+                    path: {{ include "k8s-mediamanager.qbittorrent.authPasswordKey" . }}
+            {{- include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" (list $volume)) | nindent 12 }}
+          {{- with $v.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

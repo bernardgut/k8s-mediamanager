@@ -1,6 +1,6 @@
 {{- if .Values.qbittorrent.enabled }}
 ---
-### QBITTORRENT: ingress from gateway + arr apps + bindery + cleanuparr, egress to internet (peers + trackers)
+### QBITTORRENT: ingress from gateway + arr apps + bindery + cleanuparr + manga, egress to internet (peers + trackers)
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -19,7 +19,7 @@ spec:
             - port: {{ .Values.qbittorrent.service.webui.port | quote }}
               protocol: TCP
     {{- $clients := list }}
-    {{- range $app := list "radarr" "sonarr" "lidarr" "bindery" "cleanuparr" }}
+    {{- range $app := list "radarr" "sonarr" "lidarr" "bindery" "cleanuparr" "manga" }}
     {{- if (index $.Values $app).enabled }}{{ $clients = append $clients $app }}{{ end }}
     {{- end }}
     {{- /* WARNING: an empty fromEndpoints beside a port admits every source. */}}

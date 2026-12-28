@@ -6,7 +6,8 @@
 {{- $jobs = append $jobs (include "k8s-mediamanager.books.jobName" (dict "context" $ "app" $app)) }}
 {{- end }}
 {{- end }}
-{{- if and .Values.global.prometheusRule.enabled (or $metrics $jobs) }}
+{{- $manga := and (include "k8s-mediamanager.manga.enabled" .) (not .Values.manga.suspend) .Values.manga.series }}
+{{- if and .Values.global.prometheusRule.enabled (or $metrics $jobs $manga) }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -82,5 +83,24 @@ spec:
           annotations:
             summary: '{{`{{ $labels.cronjob }}`}}: no successful run for two days'
             description: 'The declared settings are no longer enforced in the app. Without its daily run, Bindery does not clear refused downloads, and BookOrbit does not write what it looked up into the files of new books. The log of the last run names the step that fails.'
+        {{- end }}
+        {{- if $manga }}
+        - alert: KmmMangaStale
+          expr: >-
+            time() - (
+              max by (namespace) (kube_cronjob_status_last_successful_time{namespace="{{ .Release.Namespace }}", cronjob="{{ include "k8s-mediamanager.manga.name" . }}"})
+              or
+              max by (namespace) (kube_cronjob_created{namespace="{{ .Release.Namespace }}", cronjob="{{ include "k8s-mediamanager.manga.name" . }}"})
+            ) > 2 * 86400
+          # Longer than the pause between two runs, for a job that has waited for its first series.
+          for: 7h
+          labels:
+            severity: warning
+            {{- with .Values.global.prometheusRule.dailyAlertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: 'The manga job has not succeeded for two days'
+            description: 'New volumes of the followed series are neither fetched nor filed. The log of the last run names the reason.'
         {{- end }}
 {{- end }}

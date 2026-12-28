@@ -1,0 +1,245 @@
+# The job that fetches missing manga volumes, its category in qBittorrent, its network policies and its alert.
+suite: manga
+templates:
+  - templates/manga/configmap.yaml
+  - templates/manga/cronjob.yaml
+  - templates/qbittorrent/configmap.yaml
+  - templates/books-config/prometheusrule.yaml
+  - templates/network-policies/manga.cnp.yaml
+  - templates/network-policies/qbittorrent.cnp.yaml
+release:
+  name: kmm
+  namespace: media-ns
+set:
+  qbittorrent.config.auth.password: test-only
+  global.prometheusRule.enabled: true
+  manga.enabled: true
+  manga.series:
+    - name: Berserk
+    - {name: "86", names: [Eighty-Six], search: eighty six, from: 3, edition: Deluxe}
+tests:
+  - it: stays out by default
+    set:
+      manga: {enabled: false, series: []}
+    asserts:
+      - hasDocuments: {count: 0}
+        template: templates/manga/configmap.yaml
+      - hasDocuments: {count: 0}
+        template: templates/manga/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/network-policies/manga.cnp.yaml
+      - hasDocuments: {count: 0}
+        template: templates/books-config/prometheusrule.yaml
+      - notMatchRegex: {path: 'data["categories.json"]', pattern: manga}
+        template: templates/qbittorrent/configmap.yaml
+      - notContains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: manga}}
+        template: templates/network-policies/qbittorrent.cnp.yaml
+  - it: gives the job the addresses, the folders on both sides and the series
+    template: templates/manga/configmap.yaml
+    set:
+      dataVolumes.books: {existingClaim: my-books}
+      manga.dataVolume: books
+      manga.minSeeders: 5
+    asserts:
+      - equal: {path: metadata.name, value: kmm-k8s-mediamanager-manga}
+      - matchRegex: {path: 'data["fetch_manga.py"]', pattern: '^#!/usr/bin/env python3'}
+      - equal:
+          path: data["config.json"]
+          value: |
+            {
+              "downloads": "/data/downloads",
+              "giveUpDays": 3,
+              "library": "/data/media/comics/manga",
+              "minSeeders": 5,
+              "mode": "apply",
+              "qbittorrent": {
+                "category": "manga-job",
+                "downloads": "/downloads-books",
+                "passwordFile": "/secrets/qbittorrent/webui_password",
+                "url": "http://kmm-k8s-mediamanager-qbittorrent:8080",
+                "username": "admin"
+              },
+              "series": [
+                {
+                  "name": "Berserk"
+                },
+                {
+                  "edition": "Deluxe",
+                  "from": 3,
+                  "name": "86",
+                  "names": [
+                    "Eighty-Six"
+                  ],
+                  "search": "eighty six"
+                }
+              ],
+              "url": "https://nyaa.si",
+              "waitMinutes": 30
+            }
+  - it: runs with the least rights and sees the whole volume
+    template: templates/manga/cronjob.yaml
+    set:
+      dataVolumes.books: {existingClaim: my-books}
+      manga.dataVolume: books
+      manga.nodeSelector: {disk: big}
+    asserts:
+      - equal: {path: spec.suspend, value: false}
+      - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 5400}
+      - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: manga}}
+      - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: media-books, mountPath: /data}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: media-books, persistentVolumeClaim: {claimName: my-books}}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: qbittorrent, secret: {secretName: kmm-k8s-mediamanager-qbittorrent-auth, defaultMode: 288, items: [{key: webui_password, path: webui_password}]}}
+      - equal: {path: spec.jobTemplate.spec.template.spec.nodeSelector, value: {disk: big}}
+  - it: runs on the node of qBittorrent, which holds the volume
+    template: templates/manga/cronjob.yaml
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0]
+          value: {topologyKey: kubernetes.io/hostname, labelSelector: {matchLabels: {app: qbittorrent, app.kubernetes.io/instance: kmm, app.kubernetes.io/name: k8s-mediamanager}}}
+  - it: waits while there is no series, and raises no alert then
+    set:
+      manga.series: []
+    asserts:
+      - equal: {path: spec.suspend, value: true}
+        template: templates/manga/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/books-config/prometheusrule.yaml
+  - it: cuts a long name
+    template: templates/manga/cronjob.yaml
+    set:
+      fullnameOverride: a-very-long-name-for-a-release-that-goes-on-and-on-and-on
+    asserts:
+      - equal: {path: metadata.name, value: a-very-long-name-for-a-release-that-goes-on-an-manga}
+  - it: has a category that ends by itself
+    template: templates/qbittorrent/configmap.yaml
+    set:
+      manga.shareLimits: {seedingMinutes: 1440}
+    asserts:
+      - matchRegex: {path: 'data["categories.json"]', pattern: '"manga-job": \{[^}]*"seeding_time_limit": 1440[^}]*"share_limit_action": "RemoveWithContent"'}
+  - it: works without Prowlarr
+    template: templates/manga/cronjob.yaml
+    set:
+      prowlarr.enabled: false
+    asserts:
+      - equal: {path: spec.suspend, value: false}
+  - it: may reach the site and qBittorrent only
+    set:
+      manga.url: https://feed.example.org/
+    asserts:
+      - equal: {path: 'spec.egress[0]', value: {toFQDNs: [{matchName: feed.example.org}], toPorts: [{ports: [{port: "443", protocol: TCP}]}]}}
+        template: templates/network-policies/manga.cnp.yaml
+      - equal: {path: 'spec.egress[1].toEndpoints[0].matchLabels.app', value: qbittorrent}
+        template: templates/network-policies/manga.cnp.yaml
+      - lengthEqual: {path: spec.egress, count: 2}
+        template: templates/network-policies/manga.cnp.yaml
+      - equal: {path: 'spec.egressDeny[0].toEndpoints[0].matchExpressions[0].values', value: [qbittorrent]}
+        template: templates/network-policies/manga.cnp.yaml
+      - contains:
+          path: spec.ingress[1].fromEndpoints
+          content: {matchLabels: {app: manga}}
+        template: templates/network-policies/qbittorrent.cnp.yaml
+  - it: raises an alert when it no longer succeeds
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - equal: {path: 'spec.groups[0].rules[0].alert', value: KmmMangaStale}
+      - matchRegex: {path: 'spec.groups[0].rules[0].expr', pattern: 'cronjob="kmm-k8s-mediamanager-manga"'}
+---
+# A refused value stops the first template that reads it.
+suite: manga, refused values
+templates:
+  - templates/manga/configmap.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth.password: test-only
+  manga.enabled: true
+  manga.series: [{name: Berserk}]
+tests:
+  - it: refuses a name that cannot be a folder
+    set:
+      manga.series: [{name: Fate/Zero}]
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.series\[0\].name must be a text without slashes'}
+  - it: refuses a title that YAML reads as a number
+    set:
+      manga.series: [{name: 86}]
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.series\[0\].name must be a text .* in quotes'}
+  - it: refuses the same series twice
+    set:
+      manga.series: [{name: Berserk}, {name: Berserk, from: 3}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Berserk is there twice'}
+  - it: refuses a key it does not know
+    set:
+      manga.series: [{name: Berserk, volume: 3}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Berserk has an unknown key volume'}
+  - it: refuses a first volume that is no number
+    set:
+      manga.series: [{name: Berserk, from: v15}]
+    asserts:
+      - failedTemplate: {errorPattern: 'from of Berserk must be a number, got v15'}
+  - it: refuses another name that YAML reads as a number
+    set:
+      manga.series: [{name: 86 Eighty-Six, names: [86]}]
+    asserts:
+      - failedTemplate: {errorPattern: 'put 86 of 86 Eighty-Six in quotes'}
+  - it: refuses words to search for that YAML reads as a number
+    set:
+      manga.series: [{name: 86 Eighty-Six, search: 86}]
+    asserts:
+      - failedTemplate: {errorPattern: 'put 86 of 86 Eighty-Six in quotes'}
+  - it: refuses other names that are no list
+    set:
+      manga.series: [{name: Frieren, names: Sousou no Frieren}]
+    asserts:
+      - failedTemplate: {errorPattern: 'names of Frieren must be a list'}
+  - it: refuses another mode
+    set:
+      manga.mode: test
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.mode must be apply or plan, got test'}
+  - it: refuses a site without encryption or with a path
+    set:
+      manga.url: http://nyaa.si
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.url must be https:// and a host name, got http://nyaa.si'}
+  - it: needs qBittorrent
+    set:
+      qbittorrent.enabled: false
+    asserts:
+      - failedTemplate: {errorPattern: 'manga needs qbittorrent.enabled'}
+---
+suite: manga, limits of its torrents
+templates:
+  - templates/qbittorrent/configmap.yaml
+release:
+  name: kmm
+set:
+  qbittorrent.config.auth.password: test-only
+  manga.enabled: true
+tests:
+  - it: refuses a time that is over before the next run
+    set:
+      manga.shareLimits: {seedingMinutes: 120}
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.shareLimits.seedingMinutes is 120: .*use 1440 or more'}
+  - it: refuses a ratio
+    set:
+      manga.shareLimits: {ratio: 1}
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.shareLimits.ratio must stay -1'}

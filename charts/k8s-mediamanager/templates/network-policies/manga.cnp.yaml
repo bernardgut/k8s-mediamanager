@@ -1,0 +1,42 @@
+{{- if include "k8s-mediamanager.manga.enabled" . }}
+---
+### MANGA: no ingress, egress to the feed + qbittorrent
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-manga
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "manga") | nindent 4 }}
+spec:
+  description: The job holds the password of qBittorrent; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: manga
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    - toFQDNs:
+        - matchName: {{ (urlParse .Values.manga.url).hostname }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            app: qbittorrent
+      toPorts:
+        - ports:
+            - port: {{ .Values.qbittorrent.service.webui.port | quote }}
+              protocol: TCP
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [qbittorrent]
+    - toEntities:
+        - kube-apiserver
+{{- end }}

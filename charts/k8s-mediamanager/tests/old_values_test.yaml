@@ -4,6 +4,8 @@ templates:
   - templates/network-policies/qbittorrent.cnp.yaml
   - templates/qbittorrent/service-peer.yaml
   - templates/arr-sync/cronjob.yaml
+  - templates/manga/cronjob.yaml
+  - templates/network-policies/prowlarr.cnp.yaml
   - templates/arr-sync/configmap.yaml
   - templates/network-policies/arr-sync.cnp.yaml
   - templates/prometheusrule.yaml
@@ -12,6 +14,9 @@ set:
   qbittorrent.config.auth.password: test-only
   global.prometheusRule.enabled: true
   arrSync: null
+  manga: null
+  prowlarr.apiKey: test-only
+  dataVolumes.books: {existingClaim: my-books}
   lidarr.networkPolicy: null
   lidarr.auth: null
   qbittorrent.service.peer.enabled: null
@@ -22,6 +27,14 @@ tests:
       - hasDocuments: {count: 1}
   - it: renders the policies
     template: templates/network-policies/lidarr.cnp.yaml
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: leaves the manga job off
+    template: templates/manga/cronjob.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: renders the policy of Prowlarr without it
+    template: templates/network-policies/prowlarr.cnp.yaml
     asserts:
       - hasDocuments: {count: 1}
   - it: leaves arr-sync off

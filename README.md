@@ -275,12 +275,12 @@ limit. Queued torrents accrue no seeding time, so only the inactive limit stops
 them.
 
 Categories follow the enabled apps: `radarr` and `radarr-imported`, `tv-sonarr`
-and `tv-sonarr-imported`, `lidarr`, `books` and `audiobooks` (Bindery);
+and `tv-sonarr-imported`, `lidarr`, `books` and `audiobooks` (Bindery), `manga-job`;
 `qbittorrent.extraCategories` adds more. Use the same names for the
 download-client categories in each \*arr app. With library volumes, each per-app
 category saves on its app's volume and an extra category on its `volume` (see
-Library volumes). The two book categories have limits of their own, which delete
-the torrent together with its files (see [Seeding and space](#seeding-and-space)).
+Library volumes). The two book categories and `manga-job` have limits of their own, which
+delete the torrent together with its files (see [Seeding and space](#seeding-and-space)).
 
 ## \*arr apps: shutdown and startup
 
@@ -350,7 +350,7 @@ plex:
 | Value | Effect |
 |---|---|
 | `dataVolumes.<name>.existingClaim` | a library volume; pods mount it as `media-<name>` |
-| `<app>.dataVolume` (sonarr, radarr, lidarr, bindery) | the volume at `dataMountPath` and of the app's qBittorrent categories (default `media`) |
+| `<app>.dataVolume` (sonarr, radarr, lidarr, bindery, manga) | the volume at `dataMountPath` and of the app's qBittorrent categories (default `media`) |
 | `<app>.extraDataMounts` (sonarr, radarr, lidarr) | more whole volumes, e.g. `[{volume: anime, mountPath: /data-anime}]` for a second root folder |
 | `<app>.mediaSubPaths[].volume` (sonarr, radarr, lidarr, bookorbit) | the volume of a sub-path mount (default `media`) |
 | `plex.libraryVolumes.<movies\|tv\|music>` | the volume behind `/movies`, `/tv`, `/music`; the paths do not change |
@@ -375,8 +375,9 @@ The chart refuses values that would break this:
 - an unknown volume, or a volume reference that is not a quoted string;
 - a library an app imports into, whole or as a sub-path mount below the library folder (a sub-path entry without
   `subPath` mounts its whole volume), on a volume no Plex mount shows (`plex.libraryVolumes` or `plex.extraLibraries`);
-- while BookOrbit is enabled, a `bindery.dataVolume` whose books folder no `bookorbit.mediaSubPaths` entry shows, and
-  a BookOrbit mount that shows a downloads folder, because BookOrbit writes into the files it sees;
+- while BookOrbit is enabled, a `bindery.dataVolume` or `manga.dataVolume` whose library folder no
+  `bookorbit.mediaSubPaths` entry shows, and a BookOrbit mount that shows a downloads folder, because BookOrbit writes
+  into the files it sees;
 - an extra data mount of the app's own `dataVolume`, or of one volume twice; an extra category without an enabled
   `app`;
 - nested data mounts, a Plex extra library overlapping another library mount, a category name used twice, one claim
@@ -431,6 +432,15 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.15.1:
+
+- New and off by default: a job that fetches new volumes of [manga](#manga) (`manga.enabled`).
+- Covers of Open Library come from servers of the Internet Archive in Canada too. If you have a list of your own in
+  `bindery.networkPolicy.egressFQDNs` or `bookorbit.networkPolicy.egressFQDNs`, add `*.ca.archive.org`.
+- In the library *Books*, author, title and year now come from Bindery's folders and no longer from the file, which often
+  names a wrong author. Entries that are there already keep theirs until you press *Apply rules to existing books* in
+  the settings of the library.
+
 Upgrading to 2.14.0:
 
 - Bindery 1.58.0 and BookOrbit 3.14.0 change their databases for good. Before the upgrade, stop both apps, dump
@@ -472,11 +482,13 @@ The way of a book:
    *Monitor newly discovered books* to *Don't add them*.
 3. When the download is complete and holds the right book, Bindery hardlinks it to
    `media/books/<Author>/<Title (Year)>/`. The ebook and the audiobook of a title share that folder.
-4. BookOrbit finds the book within 15 minutes and looks up what the file does not say about itself. The next daily
-   run of the settings job looks it up again and writes the metadata into the file (EPUB, PDF, CBZ and CB7, not audio).
+4. BookOrbit finds the book within 15 minutes. It takes author, title and year from the folder, the rest from the file,
+   and looks up what is missing. The next daily run of the settings job looks it up again and writes the metadata into
+   the file (EPUB, PDF, CBZ and CB7, not audio).
 5. After 7 days of seeding qBittorrent deletes the download. The library keeps the book.
 
-Bindery does not fetch comics: add those, and books you already have, [by hand](#adding-files-by-hand). With
+Bindery does not fetch comics. New volumes of a manga can [come by themselves](#manga); add the other comics, and books
+you already have, [by hand](#adding-files-by-hand). With
 [`bookRequests`](#books-requests), people can also ask for a book in BookOrbit instead of adding it in Bindery.
 
 ### What must exist first
@@ -735,10 +747,48 @@ To switch it off, take the right *Request books* away from people, close or canc
 choose *Keep the library* with the administrator as *New owner*: *Delete the library too* would delete its authors and
 books.
 
+### Manga
+
+`manga.enabled: true` starts a job four times a day that follows the series you name. It searches the feed of
+[Nyaa.si](https://nyaa.si) for the volumes that the library lacks, lets qBittorrent download them in the category
+`manga-job` and hardlinks each one to `media/comics/manga/<Series>/<Series> v01.cbz`, where the library *Manga* of
+BookOrbit finds it. It needs neither Prowlarr nor a key:
+
+```yaml
+manga:
+  enabled: true
+  dataVolume: books  # the volume that holds the comics; leave it out if that is sharedStorage
+  series:
+    - name: Berserk
+    - name: "Frieren: Beyond Journey's End"
+      from: 15
+```
+
+- **Name.** It has to be the name in the titles of the releases, apart from capitals and punctuation. The site searches
+  for the words as you write them, so accents and apostrophes count: `Journeys` does not find `Journey's`. If the titles
+  carry another name, such as the Japanese, put it into `names`, and into `search` as well if they carry only that one.
+  When nothing fits, the log of the job shows what the search did find.
+- **What it takes.** The English digital edition: single volumes, packs (`v01-15`), packs of a finished series without
+  numbers and works in one volume. A new volume mostly comes in a new pack of the whole series, and then only the
+  missing files of the pack are downloaded. Chapters, scans, coloured versions, repacks, other languages and titles that
+  name another edition are left out. An omnibus edition counts its volumes in another way; `edition: Omnibus Edition`
+  follows that one instead. A pack without numbers can hold one without saying so.
+- **Part of a series is there already.** The job adds what is missing. The folder may be spelt a little differently.
+- **Size.** A new series comes completely, which can be 20 GiB and more. `from` leaves the earlier volumes out.
+- **Deleting.** A volume you delete comes back, unless you raise `from` or remove the series.
+- **Trying it.** With `mode: plan` the job only writes to its log what it would fetch. This runs it at once:
+  `kubectl create job -n <namespace> --from=cronjob/<release>-k8s-mediamanager-manga manga-now`
+- **Trouble.** A download that has stood still for `manga.giveUpDays` days makes room for another release, if there is
+  one. With `global.prometheusRule.enabled` the alert `KmmMangaStale` tells when no run has succeeded for two days.
+
+The library and the torrents in the category tell the job what is there. Leave the torrents of that category to it. It
+fetches no other comics, because public indexers hardly have any: add those [by hand](#adding-files-by-hand).
+
 ### Seeding and space
 
-- `bindery.shareLimits` ends the torrents in `books` and `audiobooks`. At the first limit reached, by default 7 days of
-  seeding or 7 days without activity, qBittorrent deletes the torrent **and its files**. The library keeps its hardlink.
+- `bindery.shareLimits` ends the torrents in `books` and `audiobooks`, `manga.shareLimits` those in `manga-job`. At the first
+  limit reached, by default 7 days of seeding or 7 days without activity, qBittorrent deletes the torrent **and its
+  files**. The library keeps its hardlink.
   A download that was not imported by then is lost, so do not ignore the [alerts](#metrics-and-monitoring).
 - A file that BookOrbit writes metadata into is a new file. The book uses its space twice until the torrent is gone,
   which is why audio files are left alone (`libraryDefaults.fileWriteAudioEnabled: false`).
@@ -746,8 +796,8 @@ books.
   it standing still, even at 99 %, and blocks the release for good.
 - With `bindery.shareLimits: null`, the limits of qBittorrent itself and those that Prowlarr has for an indexer apply
   instead. Limits that an earlier run has stored for an indexer stay until you change them in Bindery.
-- Before you switch Bindery off, remove the torrents of both categories with their files in qBittorrent. The categories
-  lose their limits and their volume with it, so the files would stay in `downloads/` for good.
+- Before you switch Bindery or the manga job off, remove the torrents of its categories with their files in qBittorrent.
+  The categories lose their limits and their volume with it, so the files would stay in `downloads/` for good.
 
 ### Books: network policies
 
@@ -761,6 +811,7 @@ of these pods therefore also carry deny rules:
 | metadata add-on | BookOrbit | `bookorbit.metadataProviders.<name>.egressFQDNs` |
 | settings job | nobody | its app |
 | requests helper | nobody | Bindery, BookOrbit |
+| manga job | nobody | qBittorrent, the host of `manga.url` |
 
 `egressFQDNs` lists Cilium `toFQDNs` selectors for port 443. Your list replaces the default one, so copy the defaults
 from `values.yaml` before you add a host. A missing host only stops what comes from it:
@@ -769,7 +820,7 @@ from `values.yaml` before you add a host. A missing host only stops what comes f
 |---|---|
 | `openlibrary.org` | Bindery's main source for authors and books, and one of BookOrbit's |
 | `api.audnex.us`, `api.audible.com` | narrators, duration and other audiobook data |
-| `covers.openlibrary.org`, `archive.org`, `*.us.archive.org`, `m.media-amazon.com`, `books.google.com`, `assets.hardcover.app`, `*.mzstatic.com`, `images.mangabaka.dev` | covers, which both apps download themselves |
+| `covers.openlibrary.org`, `archive.org`, `*.us.archive.org`, `*.ca.archive.org`, `m.media-amazon.com`, `books.google.com`, `assets.hardcover.app`, `*.mzstatic.com`, `images.mangabaka.dev` | covers, which both apps download themselves |
 | `api.hardcover.app`, `www.googleapis.com`, `comicvine.gamespot.com`, `itunes.apple.com` | that source; the first three also need a key |
 | `catalogue.bnf.fr` | BnF: its covers in BookOrbit, everything in the add-on |
 
@@ -854,7 +905,8 @@ run.
 
 **Settings that need more than the job.** `search.interval`, `library.scan_interval` and `hardcover.sync_interval`
 apply when Bindery restarts: the log says so, and `kubectl rollout restart deployment/<fullname>-bindery` does it. A new
-`metadataPrecedence` or `regexMetadata` of a library applies to books found from then on.
+`metadataPrecedence` or `regexMetadata` of a library applies to books found from then on; for the others there is
+*Apply rules to existing books* in the settings of the library.
 
 **Languages, indexer limits and libraries:**
 
@@ -1424,6 +1476,7 @@ all with severity warning:
 | `KmmBinderySchedulerStale` | Bindery has not looked at its downloads for more than an hour | `bindery.metrics` |
 | `KmmBinderyDownloadClientFailing` | more than half of Bindery's requests to qBittorrent have failed for 30 minutes | `bindery.metrics` |
 | `KmmBooksSettingsStale` | the daily run of a [settings job](#books-settings-as-code) has not succeeded for two days | kube-state-metrics |
+| `KmmMangaStale` | the [manga](#manga) job has not succeeded for two days | kube-state-metrics |
 
 Bindery needs no exporter: it serves its metrics itself, on the port of the UI at
 `<bindery.ingress.path>/metrics`, without a login. The route therefore does not forward that

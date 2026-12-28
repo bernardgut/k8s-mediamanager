@@ -204,6 +204,7 @@ media-{{ $volume }}
   (dict "app" "sonarr" "categories" (list "tv-sonarr" "tv-sonarr-imported") "library" "tv" "server" "plex")
   (dict "app" "lidarr" "categories" (list "lidarr") "library" "music" "server" "plex")
   (dict "app" "bindery" "categories" (list "books" "audiobooks") "library" "books" "server" "bookorbit")
+  (dict "app" "manga" "categories" (list "manga-job") "library" "books" "server" "bookorbit")
 ) -}}
 {{- end }}
 
@@ -211,7 +212,12 @@ media-{{ $volume }}
 {{/* that is missing. Accepts: .app, .limits                                                                       */}}
 {{- define "k8s-mediamanager.shareLimits" -}}
 {{- $out := dict -}}
-{{- range $key, $least := dict "ratio" 0.1 "seedingMinutes" 60 "inactiveSeedingMinutes" 60 -}}
+{{- /* The manga job files a download with its next run only, up to a day later; a ratio can be reached any time. */ -}}
+{{- $minutes := ternary 1440 60 (eq .app "manga") -}}
+{{- if and (eq .app "manga") (ge (float64 (.limits.ratio | default -1)) 0.0) -}}
+{{- fail "manga.shareLimits.ratio must stay -1: qBittorrent could delete a download before the next run has filed it" -}}
+{{- end -}}
+{{- range $key, $least := dict "ratio" 0.1 "seedingMinutes" $minutes "inactiveSeedingMinutes" $minutes -}}
 {{- $value := index $.limits $key -}}
 {{- if or (kindIs "invalid" $value) (lt (float64 $value) 0.0) -}}
 {{- $value = -1 -}}
@@ -336,7 +342,7 @@ media-{{ $volume }}
 {{- $downloadsShown := dict -}}
 {{- range $app := $importers -}}
 {{- $values := index $v $app -}}
-{{- if $values.enabled -}}
+{{- if ($values).enabled -}}
 {{- $dataVolume := include "k8s-mediamanager.volumeRef" (dict "volume" $values.dataVolume "where" (printf "%s.dataVolume" $app)) -}}
 {{- $shown := include "k8s-mediamanager.volumesShowing" (dict "app" $app "values" $values "folder" $v.sharedStorage.subPaths.downloads) | fromJsonArray -}}
 {{- $_ := set $downloadsShown $app $shown -}}
@@ -355,8 +361,8 @@ media-{{ $volume }}
 {{- fail (printf "%s.extraDataMounts[%d]: no qbittorrent.extraCategories entry of %s saves on volume %s" $app $i $app $volume) -}}
 {{- end -}}
 {{- end -}}
-{{- /* The chart connects Bindery to qBittorrent only. */ -}}
-{{- if and $v.transmission.enabled (ne $app "bindery") (or (ne $dataVolume "media") $values.extraDataMounts) -}}
+{{- /* The chart connects Bindery and the manga job to qBittorrent only. */ -}}
+{{- if and $v.transmission.enabled (not (has $app (list "bindery" "manga"))) (or (ne $dataVolume "media") $values.extraDataMounts) -}}
 {{- fail (printf "%s imports into a volume other than media, but Transmission only downloads to media" $app) -}}
 {{- end -}}
 {{- end -}}
@@ -394,7 +400,7 @@ media-{{ $volume }}
 {{- $library := .library -}}
 {{- $app := .app -}}
 {{- $values := index $v $app -}}
-{{- if and $values.enabled (eq .server "plex") -}}
+{{- if and ($values).enabled (eq .server "plex") -}}
 {{- $folder := trimSuffix "/" (index $v.sharedStorage.subPaths $library) -}}
 {{- $libraryVolume := include "k8s-mediamanager.volumeRef" (dict "volume" (get $libraryVolumes $library) "where" (printf "plex.libraryVolumes.%s" $library)) -}}
 {{- range (include "k8s-mediamanager.volumesShowing" (dict "app" $app "values" $values "folder" $folder) | fromJsonArray) -}}
@@ -444,6 +450,12 @@ media-{{ $volume }}
 {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.bindery.dataVolume "where" "bindery.dataVolume") -}}
 {{- if not (has $volume (include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $folder) | fromJsonArray)) -}}
 {{- fail (printf "bindery files books in %s on volume %s, which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see the imports" $folder $volume) -}}
+{{- end -}}
+{{- end -}}
+{{- if ($v.manga).enabled -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.manga.dataVolume "where" "manga.dataVolume") -}}
+{{- if not (has $volume (include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $v.manga.libraryPath) | fromJsonArray)) -}}
+{{- fail (printf "manga files volumes in %s on volume %s (manga.dataVolume), which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see them" $v.manga.libraryPath $volume) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

@@ -942,6 +942,25 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: 'qbittorrent.extraCategories\[0\].app must be one of radarr, sonarr, lidarr, bindery'
+  - it: refuses manga on a volume that BookOrbit does not show
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.books.existingClaim: my-books
+      manga.enabled: true
+      manga.dataVolume: books
+      bookorbit.enabled: true
+      bookorbit.existingSecret: bookorbit-login
+    asserts:
+      - failedTemplate:
+          errorPattern: 'manga files volumes in media/comics/manga on volume books \(manga.dataVolume\), which no bookorbit.mediaSubPaths entry shows'
+  - it: refuses manga on a volume that nobody declares
+    template: templates/sonarr/deployment.yaml
+    set:
+      manga.enabled: true
+      manga.dataVolume: bookz
+    asserts:
+      - failedTemplate:
+          errorPattern: 'manga.dataVolume: unknown data volume "bookz"'
   - it: refuses an extra category of a disabled app
     template: templates/sonarr/deployment.yaml
     set:
