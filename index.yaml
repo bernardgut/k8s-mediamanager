@@ -3,7 +3,32 @@ entries:
   k8s-mediamanager:
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-27T07:31:39.143646545Z'
+    created: "2026-12-28T13:06:37.028931797Z"
+    description: Kubernetes media manager helm chart based on onedr0p rootless images
+    digest: 78ce9f69ebb01cb59ea82e6241d0265ff596de38eb1a38944c61a458848ce615
+    home: https://github.com/bernardgut/k8s-mediamanager
+    keywords:
+    - sonarr
+    - radarr
+    - lidarr
+    - transmission
+    - plex
+    - media
+    - books
+    - audiobooks
+    - comics
+    - manga
+    - music
+    maintainers:
+    - name: bernardgut
+    name: k8s-mediamanager
+    type: application
+    urls:
+    - https://github.com/bernardgut/k8s-mediamanager/releases/download/k8s-mediamanager-2.15.1/k8s-mediamanager-2.15.1.tgz
+    version: 2.15.1
+  - apiVersion: v2
+    appVersion: 2.2.0
+    created: "2026-12-27T07:31:39.143646545Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: a16503cb60c5c9eaea917830dc31ca2cc63fd74695c31cf8fe72cedecd1932c6
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -27,7 +52,7 @@ entries:
     version: 2.13.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-26T21:32:53.140804398Z'
+    created: "2026-12-26T21:32:53.140804398Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: c6013d69cd91243baa54217f62db1920a95b8ff5c2935cc57a715ab90f589a56
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -51,7 +76,7 @@ entries:
     version: 2.12.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-26T16:51:35.865671922Z'
+    created: "2026-12-26T16:51:35.865671922Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: a2cca0901ca53f3eebaf8744a8a95413f04049ae44de56c47eaa82b4a2b31a22
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -74,7 +99,7 @@ entries:
     version: 2.11.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-26T16:43:39.429769445Z'
+    created: "2026-12-26T16:43:39.429769445Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: ca7423efcceb495dac6aac736f71ea8220578f258b9aa0854e3da57375a1fc81
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -94,7 +119,7 @@ entries:
     version: 2.10.2
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-26T16:24:19.126359749Z'
+    created: "2026-12-26T16:24:19.126359749Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: d8c46f5501e7d8752dce9acfd6ea8023db5eb334ebc02ce521c0ffe6538c3575
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -114,7 +139,7 @@ entries:
     version: 2.10.1
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-14T06:01:20.757210998Z'
+    created: "2026-12-14T06:01:20.757210998Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 8e85912702934b58fb3fc6e8089ca86dbdd8ee297723c3ea348924086727e115
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -134,7 +159,7 @@ entries:
     version: 2.10.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-12-13T20:14:59.911773514Z'
+    created: "2026-12-13T20:14:59.911773514Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: d5ef6bd4c05f657298a2a406393f13de3355cc5bc3927c01367c5390f8be820b
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -154,7 +179,7 @@ entries:
     version: 2.9.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-11-08T01:57:45.228002703Z'
+    created: "2026-11-08T01:57:45.228002703Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 4296a3fd32e77ed859da9582da6bd3c33177ab8c850c47bc3c0e4c5fe158dd2a
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -174,7 +199,7 @@ entries:
     version: 2.8.0
   - apiVersion: v2
     appVersion: 2.2.0
-    created: '2026-10-01T09:40:14.724164255Z'
+    created: "2026-10-01T09:40:14.724164255Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 74d045d0c39207145926ab2e2005a2d76da79e279a3e2d734a0974cedb3dfc1a
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -194,7 +219,7 @@ entries:
     version: 2.5.3
   - apiVersion: v2
     appVersion: 2.1.1
-    created: '2026-07-14T14:33:40.628742006Z'
+    created: "2026-07-14T14:33:40.628742006Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 03e3f33c6cc4f4c91a6b1eb9a8fb3cb19428d0976440ff9a03e5f8b791e6500b
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -214,7 +239,7 @@ entries:
     version: 2.1.1
   - apiVersion: v2
     appVersion: 2.1.0
-    created: '2026-07-14T09:54:13.616808366Z'
+    created: "2026-07-14T09:54:13.616808366Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 094b222dc3e3ce978f8bf12fbef3ce9460d5b78ef6651048f114be81942cb1a6
     home: https://github.com/bernardgut/k8s-mediamanager
@@ -234,7 +259,7 @@ entries:
     version: 2.1.0
   - apiVersion: v2
     appVersion: 1.0.1
-    created: '2024-09-20T11:17:36.249583647Z'
+    created: "2024-09-20T11:17:36.249583647Z"
     description: Kubernetes media manager helm chart based on onedr0p rootless images
     digest: 2c6ff298522559df2f8c943d3342e7b9e293b4d5ea05a6fe07a11cd2ae45b215
     name: k8s-mediamanager
@@ -242,4 +267,4 @@ entries:
     urls:
     - https://github.com/bernardgut/k8s-mediamanager/releases/download/k8s-mediamanager-1.0.1/k8s-mediamanager-1.0.1.tgz
     version: 1.0.1
-generated: '2026-12-27T09:51:00.165069000Z'
+generated: "2026-12-28T13:06:37.029003693Z"
