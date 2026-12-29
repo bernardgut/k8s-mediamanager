@@ -9,6 +9,9 @@
 {{- if not (regexMatch "^https://[a-z0-9.-]+/?$" (toString $v.url)) -}}
 {{- fail (printf "manga.url must be https:// and a host name, got %v" $v.url) -}}
 {{- end -}}
+{{- if not (regexMatch "^[1-9][0-9]{0,2}$" (include "k8s-mediamanager.manga.newPerRun" .)) -}}
+{{- fail (printf "manga.newPerRun must be a number of 1 or more, got %v" $v.newPerRun) -}}
+{{- end -}}
 {{- $names := list -}}
 {{- range $i, $series := ($v.series | default list) -}}
 {{- $name := ($series).name -}}
@@ -20,7 +23,7 @@
 {{- $names = append $names $name -}}
 {{- $unknown := without (keys $series) "name" "names" "search" "from" "edition" -}}
 {{- if $unknown }}{{ fail (printf "manga.series: %s has an unknown key %s" $name (join ", " $unknown)) }}{{ end -}}
-{{- if and (hasKey $series "from") (not (regexMatch "^[0-9]{1,3}$" (toString $series.from))) -}}
+{{- if and (hasKey $series "from") (not (regexMatch "^(0|[1-9][0-9]{0,2})$" (toString $series.from))) -}}
 {{- fail (printf "manga.series: from of %s must be a number, got %v" $name $series.from) -}}
 {{- end -}}
 {{- if and $series.names (not (kindIs "slice" $series.names)) }}{{ fail (printf "manga.series: names of %s must be a list" $name) }}{{ end -}}
@@ -30,6 +33,11 @@
 {{- end -}}
 true
 {{- end -}}
+{{- end }}
+
+{{/* How many new series a run begins; `helm upgrade --reuse-values` keeps old defaults, which lack it */}}
+{{- define "k8s-mediamanager.manga.newPerRun" -}}
+{{- ternary 2 .Values.manga.newPerRun (kindIs "invalid" .Values.manga.newPerRun) -}}
 {{- end }}
 
 {{/* Name of the CronJob, at most 52 characters */}}
@@ -54,6 +62,7 @@ true
   "downloads" (printf "%s/%s" $mount (trimSuffix "/" .Values.sharedStorage.subPaths.downloads))
   "library" (printf "%s/%s" $mount (trimSuffix "/" $v.libraryPath))
   "minSeeders" (int $v.minSeeders) "giveUpDays" (int $v.giveUpDays) "waitMinutes" (int $v.waitMinutes)
+  "newPerRun" (include "k8s-mediamanager.manga.newPerRun" . | int)
   "url" $v.url
   "qbittorrent" (dict
     "url" (printf "http://%s-qbittorrent:%v" $fullname .Values.qbittorrent.service.webui.port)

@@ -1122,6 +1122,8 @@ manga:
   # The site whose feed is searched: Nyaa.si, or a copy of it with the same feed.
   url: https://nyaa.si
   minSeeders: 3
+  # How many series without any volume a run begins at most; each can bring 20 GiB, and there are four runs a day.
+  newPerRun: 2
   # A download that has stood still for so many days makes room for another release, if there is one.
   giveUpDays: 3
   # How long a run waits for its downloads; the next run files what arrives later.
@@ -1144,6 +1146,45 @@ manga:
     limits:
       cpu: "500m"
       memory: "128Mi"
+  nodeSelector: {}
+
+# ──────────────────────────────────────────────────────────────────────────────
+# US comics (job that fetches new issues of the series below from getcomics.org; disabled by default)
+# See README "US comics" before you switch it on.
+# ──────────────────────────────────────────────────────────────────────────────
+comics:
+  enabled: false
+  # plan only writes to the log what apply would do.
+  mode: apply
+  schedule: "40 */6 * * *"
+  suspend: false
+
+  # The titles to follow. An entry takes the series of that name and all with a subtitle: "Star Wars" brings "Star Wars"
+  # and "Star Wars – Jedi Knights". Issues come that the site has posted since the first day of the year in since:
+  #   - name: Star Wars
+  #     since: 2025
+  series: []
+
+  url: https://getcomics.org
+  # A run begins no download after so many minutes; the next one goes on.
+  minutes: 60
+
+  # Volume and folder of the library, which BookOrbit must show too.
+  dataVolume: ""
+  libraryPath: media/comics/us
+
+  networkPolicy:
+    # The servers with the files, port 443, besides the host of url. Their number changes.
+    egressFQDNs:
+      - matchPattern: "*.comicfiles.ru"
+
+  resources:
+    requests:
+      cpu: "10m"
+      memory: "32Mi"
+    limits:
+      cpu: "500m"
+      memory: "256Mi"
   nodeSelector: {}
 
 # ──────────────────────────────────────────────────────────────────────────────

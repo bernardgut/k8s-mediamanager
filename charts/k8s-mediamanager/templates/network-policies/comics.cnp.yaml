@@ -1,0 +1,33 @@
+{{- if include "k8s-mediamanager.comics.enabled" . }}
+---
+### COMICS: no ingress, egress to the site only
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-comics
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "comics") | nindent 4 }}
+spec:
+  description: The job reads a site that nobody vouches for; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: comics
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    - toFQDNs:
+        - matchName: {{ (urlParse .Values.comics.url).hostname }}
+        {{- toYaml .Values.comics.networkPolicy.egressFQDNs | nindent 8 }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+  egressDeny:
+    - toEndpoints:
+        - {}
+    - toEntities:
+        - kube-apiserver
+{{- end }}

@@ -193,7 +193,7 @@ class MangaTest(unittest.TestCase):
         """Run the job once and return what it printed."""
         base = f"http://127.0.0.1:{self.port}"
         config = {"mode": mode, "downloads": str(self.root / "downloads"), "library": str(self.root / "library"),
-                  "minSeeders": 3, "giveUpDays": 3, "waitMinutes": 0,
+                  "minSeeders": 3, "giveUpDays": 3, "waitMinutes": 0, "newPerRun": 9,
                   "url": base,
                   "qbittorrent": {"url": base, "username": "admin", "passwordFile": str(self.root / "password"),
                                   "category": "manga", "downloads": "/downloads-books"},
@@ -486,6 +486,55 @@ class MangaTest(unittest.TestCase):
         self.assertIn('nothing fits among the 1 answers to "Berserk Digital"; Berserk v01 (2003) (Digital) (a)', self.run_job("Berserk"))
         self.assertEqual(self.box.commands, [])
         self.assertIn('Naruto: has nothing; nothing fits among the 0 answers to "Naruto Digital"', self.run_job("Naruto"))
+
+    def test_a_run_begins_only_a_few_series(self):
+        """A long list would bring hundreds of GiB in one night; one without an offer takes no place."""
+        self.box.releases = [release(f"{name} v01 (2003) (Digital) (a)") for name in ("Berserk", "Naruto", "Bleach", "Akira")]
+        wanted = ("Nothing", "Berserk", "Naruto", "Bleach", "Akira")
+        self.assertEqual(self.run_job(*wanted, newPerRun=2, mode="plan").count("would fetch"), 4, "plan looks at all")
+        self.assertIn("Bleach: waits, a run begins 2 new series at most", self.run_job(*wanted, newPerRun=2))
+        self.assertEqual(self.library(), ["Berserk/Berserk v01.cbz", "Naruto/Naruto v01.cbz"])
+        self.box.releases.append(release("Berserk v02 (2004) (Digital) (a)"))
+        self.run_job(*wanted, newPerRun=2)
+        self.assertEqual(len(self.library()), 5, "the next volume of a series that is there comes as well")
+
+    def test_series_with_late_lists_of_files_do_not_begin_together(self):
+        """qBittorrent may have found nobody for a night."""
+        names = ("Berserk", "Naruto", "Bleach")
+        self.box.releases, self.box.silent = [release(f"{name} v01 (2003) (Digital) (a)") for name in names], True
+        self.run_job(*names, newPerRun=1)
+        self.assertEqual(len(self.box.torrents), 3)
+        for torrent in self.box.torrents.values():
+            torrent.update(state="stoppedDL", known=True)
+        for count in (1, 2, 3):
+            self.run_job(*names, newPerRun=1)
+            self.assertEqual(self.library(), sorted(f"{name}/{name} v01.cbz" for name in names[:count]))
+
+    def test_the_limit_leaves_all_others_alone(self):
+        """What is there or on its way goes on, also behind new series, and several releases of one count once."""
+        self.box.releases, self.box.fast = [release("Akira v01 (2003) (Digital) (a)")], False
+        self.run_job("Akira")
+        self.box.fast = True
+        self.shelve("Bleach/Bleach v01.cbz")
+        self.box.releases += [release(f"{name} (2003) (Digital) (a)") for name in ("Berserk v01", "Berserk v02", "Naruto v01", "Bleach v02")]
+        text = self.run_job("Berserk", "Naruto", "Bleach", "Akira", newPerRun=2)
+        self.assertNotIn("waits", text)
+        self.assertIn("Akira: has nothing, v01 on the way", text)
+        self.assertEqual(len(self.library()), 5)
+
+    def test_a_series_that_cannot_begin_takes_no_place(self):
+        """qBittorrent refuses a torrent that somebody else has added."""
+        self.box.releases = [release(f"{name} v01 (2003) (Digital) (a)") for name in ("Berserk", "Naruto")]
+        self.box.add(0, {**self.FIELDS, "category": "mine", "savepath": "/downloads"})
+        self.run_job("Berserk", "Naruto", newPerRun=1)
+        self.assertEqual(self.library(), ["Naruto/Naruto v01.cbz"])
+
+    def test_a_series_that_breaks_off_takes_a_place(self):
+        """The next run goes on with its torrent, and so with one only."""
+        self.box.releases = [release(f"{name} v01 (2003) (Digital) (a)") for name in ("Berserk", "Naruto")]
+        self.box.failing = {"start"}
+        self.assertIn("Naruto: waits", self.run_job("Berserk", "Naruto", newPerRun=1, expect=1))
+        self.assertEqual(len(self.box.torrents), 1)
 
     # -- what goes wrong ----------------------------------------------------------------------------
     def test_a_release_without_a_usable_file_is_removed(self):

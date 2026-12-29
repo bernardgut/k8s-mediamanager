@@ -54,6 +54,7 @@ tests:
               "library": "/data/media/comics/manga",
               "minSeeders": 5,
               "mode": "apply",
+              "newPerRun": 2,
               "qbittorrent": {
                 "category": "manga-job",
                 "downloads": "/downloads-books",
@@ -87,6 +88,7 @@ tests:
     asserts:
       - equal: {path: spec.suspend, value: false}
       - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.jobTemplate.spec.backoffLimit, value: 0}
       - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 5400}
       - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: manga}}
       - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
@@ -188,6 +190,26 @@ tests:
       manga.series: [{name: Berserk, volume: 3}]
     asserts:
       - failedTemplate: {errorPattern: 'Berserk has an unknown key volume'}
+  - it: refuses a limit that is no number
+    set:
+      manga.newPerRun: two
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.newPerRun must be a number of 1 or more, got two'}
+  - it: refuses a limit of 0, with which no series would ever begin
+    set:
+      manga.newPerRun: 0
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.newPerRun must be a number of 1 or more, got 0'}
+  - it: begins two when old values lack the limit
+    set:
+      manga.newPerRun: null
+    asserts:
+      - matchRegex: {path: 'data["config.json"]', pattern: '"newPerRun": 2,'}
+  - it: refuses a first volume with a leading zero, which would be read as 0
+    set:
+      manga.series: [{name: Berserk, from: "08"}]
+    asserts:
+      - failedTemplate: {errorPattern: 'from of Berserk must be a number, got 08'}
   - it: refuses a first volume that is no number
     set:
       manga.series: [{name: Berserk, from: v15}]

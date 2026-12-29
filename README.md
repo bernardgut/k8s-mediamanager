@@ -375,7 +375,7 @@ The chart refuses values that would break this:
 - an unknown volume, or a volume reference that is not a quoted string;
 - a library an app imports into, whole or as a sub-path mount below the library folder (a sub-path entry without
   `subPath` mounts its whole volume), on a volume no Plex mount shows (`plex.libraryVolumes` or `plex.extraLibraries`);
-- while BookOrbit is enabled, a `bindery.dataVolume` or `manga.dataVolume` whose library folder no
+- while BookOrbit is enabled, a `bindery.dataVolume`, `manga.dataVolume` or `comics.dataVolume` whose library folder no
   `bookorbit.mediaSubPaths` entry shows, and a BookOrbit mount that shows a downloads folder, because BookOrbit writes
   into the files it sees;
 - an extra data mount of the app's own `dataVolume`, or of one volume twice; an extra category without an enabled
@@ -432,6 +432,9 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.16.0: the manga job begins at most two new series in one run (`manga.newPerRun`). New and off by default: a
+job that fetches [US comics](#us-comics) (`comics.enabled`).
+
 Upgrading to 2.15.2: BookOrbit scans its libraries every 15 minutes and no longer watches their folders, because it
 missed files that arrived while it read others.
 
@@ -468,7 +471,7 @@ Two apps, both disabled by default. Each also works without the other:
 | App | What it does | What it owns |
 |---|---|---|
 | Bindery, at `<gateway.restricted.hostname>/bindery` | follows authors; finds, downloads and files ebooks and audiobooks | the folder `media/books`: nothing else adds, renames or removes books there |
-| BookOrbit, at `<bookorbit.ingress.hostname>` | the library people use: reader, audiobook player and downloads, for ebooks, audiobooks and comics | the metadata of every book, also inside the files, and the libraries you fill by hand: `media/own-books` and `media/comics/us`, `/manga` and `/bd` |
+| BookOrbit, at `<bookorbit.ingress.hostname>` | the library people use: reader, audiobook player and downloads, for ebooks, audiobooks and comics | the metadata of every book, also inside the files, and the libraries that Bindery does not fill: `media/own-books` and `media/comics/us`, `/manga` and `/bd` |
 
 With BookOrbit come two small add-ons that fetch metadata for manga (MangaBaka) and from the French national library
 (BnF); `bookorbit.metadataProviders.<name>.enabled: false` leaves one out.
@@ -490,8 +493,8 @@ The way of a book:
    the file (EPUB, PDF, CBZ and CB7, not audio).
 5. After 7 days of seeding qBittorrent deletes the download. The library keeps the book.
 
-Bindery does not fetch comics. New volumes of a manga can [come by themselves](#manga); add the other comics, and books
-you already have, [by hand](#adding-files-by-hand). With
+Bindery does not fetch comics. New volumes of a manga and new issues of [US comics](#us-comics) can
+[come by themselves](#manga); add the other comics, and books you already have, [by hand](#adding-files-by-hand). With
 [`bookRequests`](#books-requests), people can also ask for a book in BookOrbit instead of adding it in Bindery.
 
 ### What must exist first
@@ -777,15 +780,51 @@ manga:
   name another edition are left out. An omnibus edition counts its volumes in another way; `edition: Omnibus Edition`
   follows that one instead. A pack without numbers can hold one without saying so.
 - **Part of a series is there already.** The job adds what is missing. The folder may be spelt a little differently.
-- **Size.** A new series comes completely, which can be 20 GiB and more. `from` leaves the earlier volumes out.
+- **Size.** A new series comes completely, which can be 20 GiB and more. `from` leaves the earlier volumes out. A run
+  begins two new series at most (`manga.newPerRun`), in the order of your list, and the others wait for the next runs.
+  By default there are four runs a day.
 - **Deleting.** A volume you delete comes back, unless you raise `from` or remove the series.
-- **Trying it.** With `mode: plan` the job only writes to its log what it would fetch. This runs it at once:
+- **Trying it.** With `mode: plan` the job only writes to its log what it would fetch, for the whole list. This runs it
+  at once:
   `kubectl create job -n <namespace> --from=cronjob/<release>-k8s-mediamanager-manga manga-now`
 - **Trouble.** A download that has stood still for `manga.giveUpDays` days makes room for another release, if there is
   one. With `global.prometheusRule.enabled` the alert `KmmMangaStale` tells when no run has succeeded for two days.
 
-The library and the torrents in the category tell the job what is there. Leave the torrents of that category to it. It
-fetches no other comics, because public indexers hardly have any: add those [by hand](#adding-files-by-hand).
+The library and the torrents in the category tell the job what is there. Leave the torrents of that category to it.
+
+### US comics
+
+`comics.enabled: true` starts a job four times a day that follows the series you name on
+[getcomics.org](https://getcomics.org) and files their issues into `media/comics/us/<Series> (<Year>)/`, where the library
+*Comics* of BookOrbit finds them. The year is that of number 1, by which ComicVine tells the runs of one title apart:
+
+```yaml
+comics:
+  enabled: true
+  dataVolume: books  # the volume that holds the comics; leave it out if that is sharedStorage
+  series:
+    - name: Star Wars
+      since: 2025
+```
+
+**Decide first whether you want this.** The site offers comics that are on sale elsewhere, and its `robots.txt` asks
+programs to stay away from its download links, which the job uses. It says what it is (`comics-fetcher`), waits three
+seconds before each request, ends its run when the site asks for a pause, and works around no check for browsers.
+
+- **Name.** The title as the site writes it. An entry takes that series and all with a subtitle: `Star Wars` brings *Star
+  Wars* and *Star Wars – Jedi Knights*, but not *Star Wars Insider*. Annuals have titles of their own on the site, so give
+  them an entry of their own, such as `Batman 2026 Annual`.
+- **What it takes.** Numbered issues that the site has posted since the year in `since`, the newest first. Packs, books,
+  reprints and old comics are left out. Files from before about spring 2025 lie on a server for browsers only.
+- **By hand.** Download such an issue in your browser and put it where the job would: with `mode: plan` its log names folder
+  and file of everything that is missing, such as `Star Wars - Ahsoka (2024)/Star Wars - Ahsoka 007 (2025)`.
+- **Time.** After `comics.minutes` a run begins no further download, and the next run goes on.
+- **Deleting.** An issue you delete comes back, unless you raise `since` or remove the series first.
+- **Trying it.** With `mode: plan` the job only writes to its log what it would fetch. Start it at once as
+  [above](#manga), with `-comics` instead of `-manga`.
+- **Trouble.** An issue of the last 30 days that cannot be fetched makes the run fail, and so do a full volume and a title
+  that the site does not have. With `global.prometheusRule.enabled` the alert `KmmComicsStale` tells when no run has
+  succeeded for two days. The log names the reason, and a file put by hand where the log says ends it.
 
 ### Seeding and space
 
@@ -815,6 +854,7 @@ of these pods therefore also carry deny rules:
 | settings job | nobody | its app |
 | requests helper | nobody | Bindery, BookOrbit |
 | manga job | nobody | qBittorrent, the host of `manga.url` |
+| comics job | nobody | the host of `comics.url`, `comics.networkPolicy.egressFQDNs` |
 
 `egressFQDNs` lists Cilium `toFQDNs` selectors for port 443. Your list replaces the default one, so copy the defaults
 from `values.yaml` before you add a host. A missing host only stops what comes from it:
@@ -1480,7 +1520,8 @@ all with severity warning:
 | `KmmBinderySchedulerStale` | Bindery has not looked at its downloads for more than an hour | `bindery.metrics` |
 | `KmmBinderyDownloadClientFailing` | more than half of Bindery's requests to qBittorrent have failed for 30 minutes | `bindery.metrics` |
 | `KmmBooksSettingsStale` | the daily run of a [settings job](#books-settings-as-code) has not succeeded for two days | kube-state-metrics |
-| `KmmMangaStale` | the [manga](#manga) job has not succeeded for two days | kube-state-metrics |
+| `KmmMangaStale` | the [manga](#manga) job has not succeeded for two days | kube-state-metrics, a run every day |
+| `KmmComicsStale` | the [comics](#us-comics) job has not succeeded for two days | kube-state-metrics, a run every day |
 
 Bindery needs no exporter: it serves its metrics itself, on the port of the UI at
 `<bindery.ingress.path>/metrics`, without a login. The route therefore does not forward that

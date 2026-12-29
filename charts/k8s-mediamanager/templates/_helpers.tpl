@@ -452,10 +452,14 @@ media-{{ $volume }}
 {{- fail (printf "bindery files books in %s on volume %s, which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see the imports" $folder $volume) -}}
 {{- end -}}
 {{- end -}}
-{{- if ($v.manga).enabled -}}
-{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.manga.dataVolume "where" "manga.dataVolume") -}}
-{{- if not (has $volume (include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $v.manga.libraryPath) | fromJsonArray)) -}}
-{{- fail (printf "manga files volumes in %s on volume %s (manga.dataVolume), which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see them" $v.manga.libraryPath $volume) -}}
+{{- range $job := list "manga" "comics" -}}
+{{- $values := index $v $job -}}
+{{- if ($values).enabled -}}
+{{- $where := printf "%s.dataVolume" $job -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $values.dataVolume "where" $where) -}}
+{{- if not (has $volume (include "k8s-mediamanager.volumesShowing" (dict "app" "bookorbit" "values" $v.bookorbit "folder" $values.libraryPath) | fromJsonArray)) -}}
+{{- fail (printf "%s files into %s on volume %s (%s), which no bookorbit.mediaSubPaths entry shows: BookOrbit would not see it" $job $values.libraryPath $volume $where) -}}
+{{- end -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}

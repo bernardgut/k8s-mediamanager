@@ -1,0 +1,77 @@
+{{- if include "k8s-mediamanager.comics.enabled" . }}
+{{- $v := .Values.comics }}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $v.dataVolume "where" "comics.dataVolume") }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8s-mediamanager.comics.name" . }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "comics") | nindent 4 }}
+spec:
+  schedule: {{ $v.schedule | quote }}
+  timeZone: {{ .Values.global.timezone | quote }}
+  {{- /* Without a series there is nothing to do. */}}
+  suspend: {{ or $v.suspend (not $v.series) }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      {{- /* A second try at once would only press a site that asks for a pause. */}}
+      backoffLimit: 0
+      {{- /* The last download may begin just before the time is up. */}}
+      activeDeadlineSeconds: {{ add 1800 (mul 60 (int $v.minutes)) }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          {{- /* Without the release labels: tools that wait for the release's pods would wait for a failed run too. */}}
+          labels:
+            app: comics
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- if .Values.serviceAccount.create }}
+          serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+          {{- end }}
+          securityContext:
+            {{- include "k8s-mediamanager.podSecurityContext" . | nindent 12 }}
+          {{- if (.Values.bookorbit).enabled }}
+          # The volume may be ReadWriteOnce, which only pods on one node can share; BookOrbit always mounts it.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "bookorbit") | nindent 22 }}
+          {{- end }}
+          containers:
+            - name: comics
+              image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
+              imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+              command: ["python3", "-I", "-B", "/config/fetch_comics.py", "--config", "/config/config.json"]
+              securityContext:
+                {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 16 }}
+              resources:
+                {{- toYaml $v.resources | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                {{- /* This folder only, because the files come from a site that nobody vouches for. */}}
+                - name: {{ include "k8s-mediamanager.dataVolumeName" (dict "context" . "volume" $v.dataVolume "where" "comics.dataVolume") }}
+                  mountPath: /comics
+                  subPath: {{ trimSuffix "/" $v.libraryPath | quote }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "k8s-mediamanager.comics.name" . }}
+                defaultMode: 292
+            {{- include "k8s-mediamanager.dataVolumeSources" (dict "context" . "volumes" (list $volume)) | nindent 12 }}
+          {{- with $v.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

@@ -1,0 +1,188 @@
+# The job that fetches US comics, its network policy and its alert.
+suite: comics
+templates:
+  - templates/comics/configmap.yaml
+  - templates/comics/cronjob.yaml
+  - templates/books-config/prometheusrule.yaml
+  - templates/network-policies/comics.cnp.yaml
+release:
+  name: kmm
+  namespace: media-ns
+set:
+  qbittorrent.config.auth.password: test-only
+  global.prometheusRule.enabled: true
+  comics.enabled: true
+  comics.series:
+    - {name: Star Wars, since: 2025}
+    - {name: "2000 AD", since: "2026"}
+tests:
+  - it: stays out by default
+    set:
+      comics: {enabled: false, series: []}
+    asserts:
+      - hasDocuments: {count: 0}
+        template: templates/comics/configmap.yaml
+      - hasDocuments: {count: 0}
+        template: templates/comics/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/network-policies/comics.cnp.yaml
+      - hasDocuments: {count: 0}
+        template: templates/books-config/prometheusrule.yaml
+  - it: tells the job what to follow
+    template: templates/comics/configmap.yaml
+    asserts:
+      - equal: {path: metadata.name, value: kmm-k8s-mediamanager-comics}
+      - matchRegex: {path: 'data["fetch_comics.py"]', pattern: '^#!/usr/bin/env python3'}
+      - equal:
+          path: data["config.json"]
+          value: |
+            {
+              "library": "/comics",
+              "minutes": 60,
+              "mode": "apply",
+              "series": [
+                {
+                  "name": "Star Wars",
+                  "since": 2025
+                },
+                {
+                  "name": "2000 AD",
+                  "since": 2026
+                }
+              ],
+              "url": "https://getcomics.org"
+            }
+  - it: runs with the least rights and sees only the folder of the comics
+    template: templates/comics/cronjob.yaml
+    set:
+      dataVolumes.books: {existingClaim: my-books}
+      comics.dataVolume: books
+      comics.minutes: 45
+      comics.nodeSelector: {disk: big}
+    asserts:
+      - equal: {path: spec.suspend, value: false}
+      - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.jobTemplate.spec.backoffLimit, value: 0}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 4500}
+      - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: comics}}
+      - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].securityContext.readOnlyRootFilesystem', value: true}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].securityContext.capabilities.drop', value: [ALL]}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          value:
+            - {name: config, mountPath: /config, readOnly: true}
+            - {name: media-books, mountPath: /comics, subPath: media/comics/us}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: media-books, persistentVolumeClaim: {claimName: my-books}}
+      - equal: {path: spec.jobTemplate.spec.template.spec.nodeSelector, value: {disk: big}}
+      - notExists: {path: spec.jobTemplate.spec.template.spec.affinity}
+  - it: runs on the node of BookOrbit, which holds the volume
+    template: templates/comics/cronjob.yaml
+    set:
+      bookorbit.enabled: true
+    asserts:
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels.app
+          value: bookorbit
+  - it: waits while there is no series, and raises no alert then
+    set:
+      comics.series: []
+    asserts:
+      - equal: {path: spec.suspend, value: true}
+        template: templates/comics/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/books-config/prometheusrule.yaml
+  - it: cuts a long name
+    template: templates/comics/cronjob.yaml
+    set:
+      fullnameOverride: a-very-long-name-for-a-release-that-goes-on-and-on-and-on
+    asserts:
+      - equal: {path: metadata.name, value: a-very-long-name-for-a-release-that-goes-on-a-comics}
+  - it: can be suspended, and raises no alert then
+    set:
+      comics.suspend: true
+    asserts:
+      - equal: {path: spec.suspend, value: true}
+        template: templates/comics/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/books-config/prometheusrule.yaml
+  - it: may reach a site of another name
+    template: templates/network-policies/comics.cnp.yaml
+    set:
+      comics.url: https://comics.example.org/
+    asserts:
+      - equal: {path: 'spec.egress[0].toFQDNs[0]', value: {matchName: comics.example.org}}
+  - it: may reach the site and nothing in the cluster
+    template: templates/network-policies/comics.cnp.yaml
+    asserts:
+      - equal: {path: spec.endpointSelector.matchLabels, value: {app: comics}}
+      - equal:
+          path: spec.egress
+          value: [{toFQDNs: [{matchName: getcomics.org}, {matchPattern: "*.comicfiles.ru"}], toPorts: [{ports: [{port: "443", protocol: TCP}]}]}]
+      - equal: {path: spec.egressDeny, value: [{toEndpoints: [{}]}, {toEntities: [kube-apiserver]}]}
+      - equal: {path: spec.ingressDeny, value: [{fromEndpoints: [{}]}, {fromEntities: [ingress]}]}
+      - notExists: {path: spec.ingress}
+  - it: raises an alert when it no longer succeeds
+    template: templates/books-config/prometheusrule.yaml
+    asserts:
+      - equal: {path: 'spec.groups[0].rules[0].alert', value: KmmComicsStale}
+      - matchRegex: {path: 'spec.groups[0].rules[0].expr', pattern: 'cronjob="kmm-k8s-mediamanager-comics"'}
+---
+# A refused value stops the first template that reads it.
+suite: comics, refused values
+templates:
+  - templates/comics/configmap.yaml
+release:
+  name: kmm
+set:
+  comics.enabled: true
+  comics.series: [{name: Saga, since: 2025}]
+tests:
+  - it: refuses a series without a year, which could bring thousands of files
+    set:
+      comics.series: [{name: Saga}]
+    asserts:
+      - failedTemplate: {errorPattern: 'since of Saga must be a year, got <nil>'}
+  - it: refuses a title that YAML reads as a number
+    set:
+      comics.series: [{name: 2000, since: 2025}]
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.series\[0\].name must be a title, in quotes'}
+  - it: refuses a title without a word
+    set:
+      comics.series: [{name: "#", since: 2025}]
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.series\[0\].name must be a title'}
+  - it: refuses the same title twice
+    set:
+      comics.series: [{name: Saga, since: 2025}, {name: Saga, since: 2026}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Saga is there twice'}
+  - it: refuses a key it does not know
+    set:
+      comics.series: [{name: Saga, since: 2025, from: 3}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Saga has an unknown key from'}
+  - it: refuses another mode
+    set:
+      comics.mode: test
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.mode must be apply or plan, got test'}
+  - it: refuses a site without encryption
+    set:
+      comics.url: http://getcomics.org
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.url must be https:// and a host name'}
+  - it: refuses a time that is no number
+    set:
+      comics.minutes: 0
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.minutes must be a number of 1 or more, got 0'}
+  - it: refuses to run without its hosts
+    set:
+      comics.networkPolicy.egressFQDNs: []
+    asserts:
+      - failedTemplate: {errorPattern: 'comics.networkPolicy.egressFQDNs must name the servers'}

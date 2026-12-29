@@ -6,8 +6,14 @@
 {{- $jobs = append $jobs (include "k8s-mediamanager.books.jobName" (dict "context" $ "app" $app)) }}
 {{- end }}
 {{- end }}
-{{- $manga := and (include "k8s-mediamanager.manga.enabled" .) (not .Values.manga.suspend) .Values.manga.series }}
-{{- if and .Values.global.prometheusRule.enabled (or $metrics $jobs $manga) }}
+{{- $fetching := list }}
+{{- if and (include "k8s-mediamanager.manga.enabled" .) (not .Values.manga.suspend) .Values.manga.series }}
+{{- $fetching = append $fetching (dict "alert" "KmmMangaStale" "what" "manga" "cronjob" (include "k8s-mediamanager.manga.name" .)) }}
+{{- end }}
+{{- if and (include "k8s-mediamanager.comics.enabled" .) (not .Values.comics.suspend) .Values.comics.series }}
+{{- $fetching = append $fetching (dict "alert" "KmmComicsStale" "what" "comics" "cronjob" (include "k8s-mediamanager.comics.name" .)) }}
+{{- end }}
+{{- if and .Values.global.prometheusRule.enabled (or $metrics $jobs $fetching) }}
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -84,23 +90,23 @@ spec:
             summary: '{{`{{ $labels.cronjob }}`}}: no successful run for two days'
             description: 'The declared settings are no longer enforced in the app. Without its daily run, Bindery does not clear refused downloads, and BookOrbit does not write what it looked up into the files of new books. The log of the last run names the step that fails.'
         {{- end }}
-        {{- if $manga }}
-        - alert: KmmMangaStale
+        {{- range $fetching }}
+        - alert: {{ .alert }}
           expr: >-
             time() - (
-              max by (namespace) (kube_cronjob_status_last_successful_time{namespace="{{ .Release.Namespace }}", cronjob="{{ include "k8s-mediamanager.manga.name" . }}"})
+              max by (namespace) (kube_cronjob_status_last_successful_time{namespace="{{ $.Release.Namespace }}", cronjob="{{ .cronjob }}"})
               or
-              max by (namespace) (kube_cronjob_created{namespace="{{ .Release.Namespace }}", cronjob="{{ include "k8s-mediamanager.manga.name" . }}"})
-            ) > 2 * 86400
-          # Longer than the pause between two runs, for a job that has waited for its first series.
-          for: 7h
+              max by (namespace) (kube_cronjob_created{namespace="{{ $.Release.Namespace }}", cronjob="{{ .cronjob }}"})
+            ) > 86400
+          # Longer than the pause between two runs a day apart, for a job that was suspended or waited for its first series.
+          for: 26h
           labels:
             severity: warning
-            {{- with .Values.global.prometheusRule.dailyAlertLabels }}
+            {{- with $.Values.global.prometheusRule.dailyAlertLabels }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
           annotations:
-            summary: 'The manga job has not succeeded for two days'
-            description: 'New volumes of the followed series are neither fetched nor filed. The log of the last run names the reason.'
+            summary: 'The {{ .what }} job has not succeeded for two days'
+            description: 'New {{ if eq .what "manga" }}volumes{{ else }}issues{{ end }} of the followed series are not fetched, or some of them. The log of the last run names the reason.'
         {{- end }}
 {{- end }}

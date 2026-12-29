@@ -952,7 +952,18 @@ tests:
       bookorbit.existingSecret: bookorbit-login
     asserts:
       - failedTemplate:
-          errorPattern: 'manga files volumes in media/comics/manga on volume books \(manga.dataVolume\), which no bookorbit.mediaSubPaths entry shows'
+          errorPattern: 'manga files into media/comics/manga on volume books \(manga.dataVolume\), which no bookorbit.mediaSubPaths entry shows'
+  - it: refuses comics on a volume that BookOrbit does not show
+    template: templates/sonarr/deployment.yaml
+    set:
+      dataVolumes.books.existingClaim: my-books
+      comics.enabled: true
+      comics.dataVolume: books
+      bookorbit.enabled: true
+      bookorbit.existingSecret: bookorbit-login
+    asserts:
+      - failedTemplate:
+          errorPattern: 'comics files into media/comics/us on volume books \(comics.dataVolume\), which no bookorbit.mediaSubPaths entry shows'
   - it: refuses manga on a volume that nobody declares
     template: templates/sonarr/deployment.yaml
     set:

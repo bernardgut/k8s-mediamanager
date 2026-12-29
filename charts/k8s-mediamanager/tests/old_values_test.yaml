@@ -5,6 +5,7 @@ templates:
   - templates/qbittorrent/service-peer.yaml
   - templates/arr-sync/cronjob.yaml
   - templates/manga/cronjob.yaml
+  - templates/comics/cronjob.yaml
   - templates/network-policies/prowlarr.cnp.yaml
   - templates/arr-sync/configmap.yaml
   - templates/network-policies/arr-sync.cnp.yaml
@@ -15,6 +16,7 @@ set:
   global.prometheusRule.enabled: true
   arrSync: null
   manga: null
+  comics: null
   prowlarr.apiKey: test-only
   dataVolumes.books: {existingClaim: my-books}
   lidarr.networkPolicy: null
@@ -31,6 +33,10 @@ tests:
       - hasDocuments: {count: 1}
   - it: leaves the manga job off
     template: templates/manga/cronjob.yaml
+    asserts:
+      - hasDocuments: {count: 0}
+  - it: leaves the comics job off
+    template: templates/comics/cronjob.yaml
     asserts:
       - hasDocuments: {count: 0}
   - it: renders the policy of Prowlarr without it

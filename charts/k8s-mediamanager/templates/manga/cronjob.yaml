@@ -18,7 +18,8 @@ spec:
   failedJobsHistoryLimit: 1
   jobTemplate:
     spec:
-      backoffLimit: 1
+      {{- /* A second pod would begin new series of its own; the next run goes on where this one stopped. */}}
+      backoffLimit: 0
       {{- /* The searches come on top of the wait for the downloads. */}}
       activeDeadlineSeconds: {{ add 3600 (mul 60 (int $v.waitMinutes)) }}
       ttlSecondsAfterFinished: 86400

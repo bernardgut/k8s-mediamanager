@@ -305,7 +305,7 @@ class Job:
 
     def __init__(self, config, writes):
         """Prepare the apps and the folders."""
-        self.config, self.writes, self.failed = config, writes, 0
+        self.config, self.writes, self.failed, self.begun = config, writes, 0, set()
         self.nyaa, self.client = Nyaa(config["url"]), Client(config["qbittorrent"])
         self.downloads = pathlib.Path(config["downloads"]) / config["qbittorrent"]["category"]
         self.series = {entry["name"]: Series(entry, pathlib.Path(config["library"])) for entry in config["series"]}
@@ -382,6 +382,11 @@ class Job:
         """Find releases with missing volumes and download these from the best ones."""
         shelf, coming, stuck, tried = series.shelf(), set(), [], set()
         mine = [torrent for torrent in self.client.torrents() if torrent["series"] == series.name]
+        # A torrent whose files are not chosen yet has not begun.
+        new = not shelf and not any(torrent["chosen"] for torrent in mine)
+        if new and len(self.begun) >= self.config["newPerRun"]:
+            log(f"{series.name}: waits, a run begins {len(self.begun)} new series at most")
+            return
         # First what is on its way in any of them, or one would fetch what the next one in the list has almost done.
         for torrent in mine:
             if not self._stuck(torrent):
@@ -477,6 +482,8 @@ class Job:
             log(f"{series.name}: nothing new in {what}: {len(files)} files, {short(inside) or 'no volume'}")
             self.client.delete(torrent)
             return set()
+        if not have:
+            self.begun.add(series.name)
         self.client.choose(torrent, picked.values(), [file for file in files if file not in picked.values()])
         size = sum(file["size"] for file in picked.values()) / 2 ** 30
         log(f"{series.name}: fetching {short(picked)} from {what}: {len(picked)} of {len(files)} files, {size:.1f} GiB")
