@@ -955,11 +955,10 @@ bookorbit:
 
     # Fields every library starts from; its own win.
     libraryDefaults:
-      watch: true
-      # Finds what arrived while the pod was down.
-      autoScanCronExpression: "30 11 * * *"
-      # WARNING: file by file, watching takes the discs of an audiobook for books of their own; a library with
-      # one folder per book needs watch: false and a frequent scan (incremental, silent when nothing is new).
+      # WARNING: with watch: true BookOrbit misses files that arrive while it reads others, and takes the discs of an
+      # audiobook for books of their own. The scan is incremental and silent when nothing is new.
+      watch: false
+      autoScanCronExpression: "*/15 * * * *"
       # The path below the library folder fills in what a file does not say about itself.
       metadataPrecedence: [embedded, opfFile, regex]
       fileWriteEnabled: true
@@ -987,8 +986,6 @@ bookorbit:
         folders: [/library/books]
         # An ebook and its audiobook in one folder are one title.
         organizationMode: book_per_folder
-        watch: false
-        autoScanCronExpression: "*/15 * * * *"
         # Author, title and year from Bindery's folders, <Author>/<Title (Year)>/<file>, and the rest from the file:
         # many files name a wrong author or title.
         metadataPrecedence: [regex, embedded, opfFile]
@@ -1006,8 +1003,6 @@ bookorbit:
         organizationMode: book_per_folder
         # A metadata.opf beside the book, as Calibre writes it, knows more than what many PDFs say about themselves.
         metadataPrecedence: [opfFile, embedded, regex]
-        watch: false
-        autoScanCronExpression: "*/15 * * * *"
         fileNamingPattern: "<{authors:first}|Unknown Author>/<{title}|{originalFilename}>< ({year})>/{originalFilename}"
         dock:
           # The second format of a title joins the first.

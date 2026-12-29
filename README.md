@@ -432,6 +432,9 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.15.2: BookOrbit scans its libraries every 15 minutes and no longer watches their folders, because it
+missed files that arrived while it read others.
+
 Upgrading to 2.15.1:
 
 - New and off by default: a job that fetches new volumes of [manga](#manga) (`manga.enabled`).
@@ -935,8 +938,9 @@ bookorbit:
   title or the author's name, three times with umlauts, and a few more with apostrophes, number words or a subtitle. An
   indexer that blocks Prowlarr is lost to the other apps too.
 - *A library* set to `null` is left out; one that exists already stays in BookOrbit. A new one needs `icon`, `folders`
-  and `organizationMode`. With `book_per_folder` it also needs `watch: false` and a frequent `autoScanCronExpression`:
-  file by file, watching takes the discs of an audiobook for books of their own.
+  and `organizationMode`. BookOrbit scans all of them every 15 minutes (`bookorbit.config.libraryDefaults`). With
+  `watch: true` a file appears at once, but BookOrbit misses those that arrive while it reads others, and takes the
+  discs of an audiobook for books of their own.
 
 ### Upgrading Bindery and BookOrbit
 
