@@ -36,6 +36,8 @@ LIVE_ALBUM = "Mystery White Boy: Live '95–'96"
 LAS, LAS_ALBUM = "ff3e88b3-7354-4f30-967c-1a61ebc8c642", "The La’s"
 # The tags of MP3 files separate several artists with a slash.
 ACDC, ACDC_ALBUM = "66c662b6-6e2f-4930-8610-912e24c63ed1", "Flick of the Switch"
+# Loaded with names that Lidarr refuses: the first with the right songs, the second with others.
+RIGHT, OTHER = "Powerage", "Let There Be Rock"
 # Ids that MusicBrainz has merged into those of the artist and of the live album.
 OLD_BUCKLEY, OLD_LIVE_ALBUM = "895ac4f8-d9e5-4a15-8861-e0bd4a9c1507", "174715da-3634-4a02-b6fd-367a7098dcf7"
 
@@ -146,8 +148,11 @@ class Contract(unittest.TestCase):
         """Return one album of an artist."""
         return next(item for item in self.lidarr.api.get("album", artistId=artist) if item["title"] == title)
 
-    def tones(self, artist, album, folder, suffix="flac"):
-        """Generate an album with real titles and lengths, once, and return its number of tracks."""
+    def tones(self, artist, album, folder, suffix="flac", change=None):
+        """Generate an album with real titles and lengths, once, and return its number of tracks.
+
+        `change` gets a track and returns another (title, length in seconds).
+        """
         releases = [item for item in album["releases"] if item["format"] == "CD"] or album["releases"]
         release = min(releases, key=lambda item: item["trackCount"])
         tracks = self.lidarr.api.get("track", artistId=artist["id"], albumId=album["id"], albumReleaseId=release["id"])
@@ -158,9 +163,10 @@ class Contract(unittest.TestCase):
             jobs = []
             with concurrent.futures.ThreadPoolExecutor(4) as pool:
                 for number, track in enumerate(tracks):
-                    name = f"{int(track['trackNumber']):02d} - {track['title'].replace('/', '_')}.{suffix}"
-                    jobs.append(pool.submit(tone, partial / name, track["duration"] / 1000, {
-                        "title": track["title"], "track": track["trackNumber"], "disc": track["mediumNumber"],
+                    title, length = change(track) if change else (track["title"], track["duration"] / 1000)
+                    name = f"{int(track['trackNumber']):02d} - {title.replace('/', '_')}.{suffix}"
+                    jobs.append(pool.submit(tone, partial / name, length, {
+                        "title": title, "track": track["trackNumber"], "disc": track["mediumNumber"],
                         "artist": artist["artistName"], "album_artist": artist["artistName"], "album": album["title"],
                         "date": album["releaseDate"][:4]}, 220 + 20 * number))
             for job in jobs:
@@ -528,7 +534,62 @@ class Contract(unittest.TestCase):
         order = arr_sync.search_order(arr_sync.read_library(self.lidarr), now, set(), "Lossless")
         self.assertEqual(order[-1][1].title, ACDC_ALBUM)
 
-    def test_13_exporter_reads_this_version(self):
+    def test_13_a_refused_download_is_judged_by_its_songs(self):
+        """Lidarr refuses two albums for one title; the one with the right lengths comes in, the other stays out."""
+        api = self.lidarr.api
+        artist = next(item for item in api.get("artist") if item["foreignArtistId"] == ACDC)
+        albums = {title: self.album(artist["id"], title) for title in (RIGHT, OTHER)}
+
+        def change(track, seconds):
+            """Give the first song a title that nobody expects, and every song some seconds more."""
+            first = int(track["trackNumber"]) == 1
+            return "Quite Another Name in This File" if first else track["title"], track["duration"] / 1000 + seconds
+        count = {}
+        # Lidarr itself does not mind ten seconds.
+        for title, more in ((RIGHT, 0.8), (OTHER, 6)):
+            folder = f"ACDC - {title} ({albums[title]['releaseDate'][:4]}) [FLAC]-LAB"
+            count[title] = self.tones(artist, albums[title], folder,
+                                      change=lambda track, seconds=more: change(track, seconds))
+            self.upload(folder, "indexer", "albums")
+        api.call("PUT", "album/monitor", {"albumIds": [album["id"] for album in albums.values()], "monitored": True})
+        self.lidarr.run_command("AlbumSearch", 120, albumIds=[album["id"] for album in albums.values()])
+        states = numbers = {}
+        for _ in range(90):
+            self.lidarr.run_command("RefreshMonitoredDownloads", 30)
+            queue = [item for item in api.get("queue", page=1, pageSize=10)["records"] if item.get("albumId")]
+            states = {item["albumId"]: item["trackedDownloadState"] for item in queue}
+            numbers = {item["albumId"]: item["downloadId"] for item in queue}
+            if [states.get(album["id"]) for album in albums.values()] == ["importFailed"] * 2:
+                break
+            time.sleep(1)
+        self.assertEqual(set(states.values()), {"importFailed"}, states)
+
+        accept = [{"artist": "The La’s", "reason": "test"}, {"artist": "AC/DC", "reason": "test"}]
+        text = self.sync("plan", desired=self.changed(accept=accept, importRefused=True))
+        self.assertIn(f"refused download of AC/DC - {RIGHT} would be imported: {count[RIGHT]} of {count[RIGHT]}", text)
+        self.assertIn(f"refused download of AC/DC - {OTHER} stays out: {count[OTHER]} of {count[OTHER]} songs differ "
+                      "in length, by up to 6 s", text)
+        text = self.settled("apply", desired=self.changed(accept=accept, importRefused=True))
+        self.assertIn(f"IMPORT AC/DC - {RIGHT}: {count[RIGHT]} of {count[RIGHT]} songs, which Lidarr had refused", text)
+        files = {title: api.get("trackfile", albumId=album["id"]) for title, album in albums.items()}
+        self.assertEqual({title: len(rows) for title, rows in files.items()}, {RIGHT: count[RIGHT], OTHER: 0})
+        self.assertTrue(all(row["path"].startswith(f"/music/AC+DC/{RIGHT} (") for row in files[RIGHT]))
+        self.assertEqual({row["releaseGroup"] for row in files[RIGHT]}, {"LAB"}, "as after Lidarr's own import")
+        self.assertTrue(api.get(f"album/{albums[RIGHT]['id']}")["anyReleaseOk"], "the edition stays free")
+        events = api.get("history", page=1, pageSize=1000, downloadId=numbers[albums[RIGHT]["id"]])["records"]
+        kinds = [event["eventType"] for event in events]
+        self.assertEqual((kinds.count("trackFileImported"), kinds[-1]), (count[RIGHT], "grabbed"), "newest first")
+        self.assertIn(f"ACDC - {RIGHT}", in_volumes("ls /m/downloads"), "the torrent keeps its files")
+        self.lidarr.run_command("RefreshMonitoredDownloads", 30)
+        left = {item["albumId"] for item in api.get("queue", page=1, pageSize=10)["records"] if item.get("albumId")}
+        self.assertEqual(left, {albums[OTHER]["id"]})
+        # The next run checks tags, cover and Plex of the new album, and has nothing left to import.
+        text = self.settled("apply", desired=self.changed(accept=accept, importRefused=True))
+        self.assertNotIn("IMPORT", text)
+        self.assertEqual(len([track for track in self.plex.tracks(self.plex.section()["key"])
+                              if f"/{RIGHT} (" in track.path and not track.deleted]), count[RIGHT])
+
+    def test_14_exporter_reads_this_version(self):
         """The metrics sidecar understands this Lidarr and gets its key from the environment."""
         with tempfile.NamedTemporaryFile("w", dir=SECRETS, suffix=".env") as env:
             env.write(f"APIKEY={(SECRETS / 'my-lidarr/api_key').read_text()}\n"

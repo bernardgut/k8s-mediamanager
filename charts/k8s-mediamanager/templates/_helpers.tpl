@@ -1200,7 +1200,9 @@ webui_password
 {{- if not $sync.apps -}}
 {{- fail "arrSync.enabled needs at least one app in arrSync.apps" -}}
 {{- end -}}
-{{- $out := dict "schema" 1 "search" $sync.search "accept" ($sync.accept | default list) -}}
+{{- /* As text, because --reuse-values lacks the key. */ -}}
+{{- $refused := eq (toString $sync.importRefused) "true" -}}
+{{- $out := dict "schema" 1 "search" $sync.search "accept" ($sync.accept | default list) "importRefused" $refused -}}
 {{- range $name, $spec := $sync.apps -}}
 {{- if not (has $name (list "lidarr" "prowlarr" "plex")) -}}
 {{- fail (printf "arrSync.apps.%s: only lidarr, prowlarr and plex are supported" $name) -}}

@@ -438,6 +438,10 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.19.0: nothing to do. New and off by default: arr-sync can import an album that Lidarr has refused although
+its songs are right (`arrSync.importRefused`, see [arr-sync](#arr-sync)). Its look at stuck downloads on Tuesdays now comes
+after the searches.
+
 Upgrading to 2.18.0: arr-sync empties Plex's trash up to a week later while a playlist shows a deleted file, because the
 entry of the playlist would go with it. New and off by default: a job that fetches
 [single songs](#songs-single-songs-and-playlists) and keeps playlists in Plex (`songs.enabled`), and `lidarr.seeding: false`,
@@ -1189,6 +1193,7 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 | `arrSync.mode` | `plan` | `plan` prints the differences and runs the checks; `apply` also writes, saves the wish list and searches |
 | `arrSync.suspend` | `false` | stops the schedule |
 | `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist is back on the default profile |
+| `arrSync.importRefused` | `false` | imports downloads that Lidarr refused although they are right, see below |
 | `arrSync.accept` | `[]` | known deviations; they are printed but do not fail the run. `{artist: ..., reason: ...}` covers the options of an artist, `{folder: /music/..., reason: ...}` the findings of one album |
 | `arrSync.state` | Lidarr's claim, `arr-sync` | folder of the wish list copies; the job mounts nothing else of the claim |
 | `arrSync.apps.<app>.version` | | the version the settings were tested with; an app of any other version is not written to |
@@ -1228,7 +1233,28 @@ kube-state-metrics and a daily schedule.
 | `the metadata server does not answer ...` | wait a few days; see "Another metadata server" |
 | `search stopped: ...`, `search of ...` | no indexer or download client is left: System, Status in Lidarr names it. As a mere note it is one indexer's short failure; the next run goes on |
 | `download ... is in the queue since ...`, `download ... was added by hand ...`, `indexer: ...` | checked on Tuesdays: import or remove the download under Activity; repair the indexer in Prowlarr |
+| `only n files of a download came in ...` | the disk was full, or a file could not be read: import the rest by hand under Activity, Queue. Or delete the files of the album; then the next run tries again |
+| `refused download ...: ...` | Lidarr failed while the job looked at this download; the next run tries again. When it stays, import or remove it under Activity |
 | `cannot read the wish list copy ...` | a damaged file: delete it |
+
+**Refused downloads.** Lidarr leaves out a finished album when one title carries an addition in brackets, or when an edition
+has a disc that no download holds, such as the vinyl single of a box. With `arrSync.importRefused: true` the daily run imports such
+an album if all of this is true:
+
+- Lidarr recognises the album, and its only reasons are missing songs or a song whose name is not close enough;
+- the album is still wished and has no files, and the folder of its artist holds none that Lidarr could not assign;
+- there are at least four files, all lossless, and each is exactly one song of one edition of the wished album;
+- every length agrees within two seconds;
+- no name says instrumental, a cappella, karaoke, backing track, tribute or "(clean)", unless the album's own name does;
+- only whole vinyl or video discs of the edition are missing, and they are the smaller part;
+- the disk keeps the free space that Lidarr's settings ask for.
+
+The log names each import, and for every other download in Lidarr's state `importFailed` the reason why it stays out; `plan`
+only writes what would happen. If Cleanuparr removes failed imports, give the job two days:
+`cleanuparr.config.arr.lidarr.failedImportMaxStrikes` times the interval of its queue cleaner should be at least 48 hours, or it
+deletes a download before a run has seen it. An album without its vinyl disc stays on Lidarr's list of missing albums. The daily
+searches leave it alone, but RSS, "Search All" and a search for the artist load it again and again, so turn the album's bookmark
+off if you use them.
 
 **Wish list.** Wishes are made in Lidarr's page. Every `apply` writes them to a dated file with MusicBrainz ids and names
 only and keeps 90. To put lost wishes back, run the mode `restore` with the name of a copy as second argument

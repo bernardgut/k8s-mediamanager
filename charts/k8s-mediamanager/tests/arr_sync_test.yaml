@@ -47,6 +47,12 @@ tests:
       arrSync.search.albumsPerRun: 20
     asserts:
       - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 6000}
+  - it: imports refused downloads only when told, and gives them time
+    template: templates/arr-sync/cronjob.yaml
+    set:
+      arrSync.importRefused: true
+    asserts:
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 5580}
   - it: runs on Lidarr's node, whose claim it shares
     template: templates/arr-sync/cronjob.yaml
     asserts:
@@ -91,6 +97,7 @@ tests:
     template: templates/arr-sync/configmap.yaml
     asserts:
       - matchRegex: {path: 'data["desired.json"]', pattern: '"url": "http://kmm-k8s-mediamanager-lidarr:8686/lidarr"'}
+      - matchRegex: {path: 'data["desired.json"]', pattern: '"importRefused": false'}
       - matchRegex: {path: 'data["desired.json"]', pattern: '"url": "http://kmm-k8s-mediamanager-plex:32400"'}
       - matchRegex: {path: 'data["desired.json"]', pattern: '"\$file": "/arr-secrets/my-lidarr/api_key"'}
   - it: reaches only the apps it keeps, and nothing reaches it

@@ -55,6 +55,10 @@ READY_TIMEOUT = 120
 SEARCH_TIMEOUT = 240
 REFRESH_TIMEOUT = 3600
 PLEX_SCAN_TIMEOUT = 600
+# For reading every file of a refused download, and again for copying it. The Job's deadline covers a last one that
+# begins just before LAST_REFUSED is over.
+IMPORT_TIMEOUT = 900
+LAST_REFUSED = 900
 
 # Lidarr answers a lookup of an artist it already has from its own database, so the probe takes one it does not have.
 PROBE_ARTISTS = ("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "a74b1b7f-71a5-4011-9441-d0b5e4122711",
@@ -66,6 +70,19 @@ PROBE_ARTISTS = ("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "a74b1b7f-71a5-4011-944
 SEARCH_BLOCKERS = {"IndexerStatusCheck": False, "IndexerSearchCheck": True, "DownloadClientCheck": True,
                    "DownloadClientStatusCheck": True}
 IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
+
+# Lidarr's reasons that the songs can disprove: a missing disc, or a song whose name is far from the right one. Not when
+# the album as a whole does not match, or when tags or fingerprint of a song name another recording.
+WEAK_REASON = re.compile(r"Has missing tracks|(Worst track match|Track match is not close enough)(?!.*recording id)")
+LOSSLESS = {"FLAC", "FLAC 24bit", "ALAC", "ALAC 24bit", "APE", "WavPack", "WAV"}
+# Discs of an edition that no download of its music holds.
+OTHER_MEDIA = re.compile(r"vinyl|dvd|blu-?ray|vhs|laserdisc", re.IGNORECASE)
+# The same songs with the same lengths, but not the wished recording.
+OTHER_VERSION = re.compile(r"instrumental|a ?c+app?ell?a|karaoke|backing track|tribute|(?<=[\[(])clean\b",
+                           re.IGNORECASE)
+SECONDS_APART = 2
+# The lengths of fewer songs could agree by chance.
+FEWEST_SONGS = 4
 
 # Differences that an untagged file shows. Genres, label, dates and media are edited in MusicBrainz all the time.
 IDENTITY_TAGS = {"Title", "Artist", "Album", "Album Artist", "Track", "Track Count", "Disc", "Disc Count"}
@@ -248,7 +265,7 @@ REQUIRED_KEYS = {
     "plex.section": {"title", "type", "agent", "scanner", "language", "locations", "prefs"},
 }
 OPTIONAL_KEYS = {
-    "": {"accept", "search", "lidarr", "prowlarr", "plex"},
+    "": {"accept", "search", "importRefused", "lidarr", "prowlarr", "plex"},
     "lidarr": {"login", "config", "qualitydefinition", "customformat", "qualityprofile", "metadataprofile",
                "releaseprofile", "downloadclient", "notification", "importlist", "absent"},
     "prowlarr": {"applications", "absent"},
@@ -343,7 +360,7 @@ class Api:
         self.headers = {"Accept": "application/json", **headers}
         self.timeout = timeout
 
-    def request(self, method, path, body=None, params=None, form=None, headers=None):
+    def request(self, method, path, body=None, params=None, form=None, headers=None, timeout=None):
         """Send one request.
 
         Args:
@@ -353,6 +370,7 @@ class Api:
             params: Query parameters; list values repeat the name.
             form: Fields to send as a form instead of JSON.
             headers: Additional headers.
+            timeout: Seconds to wait instead of the client's own limit.
 
         Returns:
             (status, headers, content) for every status the server answers.
@@ -373,7 +391,7 @@ class Api:
         request = urllib.request.Request(url, data=data, headers=sent, method=method)
         try:
             try:
-                answer = _OPENER.open(request, timeout=self.timeout)
+                answer = _OPENER.open(request, timeout=timeout or self.timeout)
             except urllib.error.HTTPError as exc:
                 answer = exc
             with answer:
@@ -382,16 +400,18 @@ class Api:
             cause = exc.reason if isinstance(exc, urllib.error.URLError) else exc
             raise HttpError(0, f"{self.app}: {method} {path}: {type(cause).__name__}: no answer") from exc
 
-    def call(self, method, path, body=None, params=None, headers=None):
+    def call(self, method, path, body=None, params=None, headers=None, timeout=None):
         """Send one request and return the decoded JSON answer, or None for an empty one.
 
         Raises:
-            HttpError: When there is no answer or its status is not 2xx. Only reads are tried again.
+            HttpError: When there is no answer or its status is not 2xx. Only reads are tried again, and none that has
+                a limit of its own, because it is long work for the app.
         """
-        attempts = 3 if method == "GET" else 1
+        attempts = 3 if method == "GET" and not timeout else 1
         for attempt in range(1, attempts + 1):
             try:
-                status, _, content = self.request(method, self.prefix + path, body, params, headers=headers)
+                status, _, content = self.request(method, self.prefix + path, body, params, headers=headers,
+                                                  timeout=timeout)
             except HttpError:
                 if attempt == attempts:
                     raise
@@ -1576,10 +1596,15 @@ def metadata_down_since(store, now, report):
     return since
 
 
-def check_stuck(lidarr, now, report):
-    """Report downloads that wait for too long, or for an import by hand when Lidarr did not start them itself."""
+def check_stuck(lidarr, now, report, imported=()):
+    """Report downloads that wait for too long, or for an import by hand when Lidarr did not start them itself.
+
+    Lidarr still lists the downloads that this run has `imported`.
+    """
     queue = lidarr.api.get("queue", page=1, pageSize=1000, includeUnknownArtistItems="true")
     for item in queue["records"]:
+        if item.get("downloadId") in imported:
+            continue
         added = parse_time(item.get("added"))
         if added and now - added > STUCK_AFTER:
             report.finding(f"download {item['title']!r} is in the queue since {added:%Y-%m-%d} ({item.get('status')})")
@@ -1664,6 +1689,188 @@ def search_albums(lidarr, artists, limit, default_profile, now, report):
             report.finding(f"search of {artist.name} - {album.title}: {exc.message}")
             return
         log(f"SEARCH {artist.name} - {album.title}: {command.get('message') or 'done'}")
+
+
+# -- downloads that Lidarr refused ------------------------------------------------------------------
+def seconds_of(text):
+    """Return a length such as 00:04:05.5000000 in seconds, or None."""
+    found = re.fullmatch(r"(\d+):(\d\d):(\d\d(?:\.\d+)?)", text or "")
+    return int(found[1]) * 3600 + int(found[2]) * 60 + float(found[3]) if found else None
+
+
+def strong_reason(item, rows=()):
+    """Return the first of Lidarr's reasons that its songs cannot disprove, or None."""
+    reasons = [text for message in item.get("statusMessages") or [] for text in message.get("messages") or []]
+    reasons += [entry["reason"] for row in rows for entry in row.get("rejections") or []]
+    return next((f"Lidarr says {reason!r}" for reason in reasons if not WEAK_REASON.match(reason)), None)
+
+
+def other_version(item, album, rows):
+    """Return a word such as "karaoke" that a name in the download has and the wished album has not, or None."""
+    def words(*texts):
+        return {word.lower() for text in texts for word in OTHER_VERSION.findall(text or "")}
+
+    found = words(item.get("title"), *((row.get("audioTags") or {}).get("albumTitle") for row in rows))
+    songs = [words(row["tracks"][0].get("title")) for row in rows]
+    for row, known in zip(rows, songs):
+        found |= words((row.get("audioTags") or {}).get("title")) - known
+    # An album can have an edition of nothing but such versions.
+    found |= set.intersection(*songs)
+    return min(found - words(album["title"], album.get("disambiguation")), default=None)
+
+
+def missing_songs(rows, album, tracks):
+    """Return what is missing and should be there, or None.
+
+    Whole vinyl and video discs may be missing, but only beside others: Lidarr does not tell a CD from a vinyl disc when
+    it chooses the edition, so the first half of a double album can look like one vinyl disc of two.
+    """
+    release = next((entry for entry in album["releases"] if entry["id"] == rows[0]["albumReleaseId"]), {})
+    formats = {medium["mediumNumber"]: medium.get("mediumFormat") or "unknown" for medium in release.get("media") or []}
+    here = {row["tracks"][0]["id"] for row in rows}
+    if not here <= {track["id"] for track in tracks}:
+        return "Lidarr does not tell the songs of the edition"
+    songs = collections.Counter(track["mediumNumber"] for track in tracks)
+    gone = collections.Counter(track["mediumNumber"] for track in tracks if track["id"] not in here)
+    for number, count in sorted(gone.items()):
+        if count < songs[number]:
+            return f"{count} of {songs[number]} songs of disc {number} are missing"
+        if not OTHER_MEDIA.search(formats.get(number, "unknown")):
+            return f"disc {number} ({formats.get(number, 'unknown')}) is missing"
+    same = [number for number in songs if number not in gone and OTHER_MEDIA.search(formats.get(number, "unknown"))]
+    if gone and same or sum(gone.values()) >= len(here):
+        return f"disc {min(gone)} is missing, and the edition is not clear"
+    return None
+
+
+def doubt(item, album, rows, tracks):
+    """Return why a refused download must stay out, or None when it is right beyond doubt.
+
+    Args:
+        item: The download in Lidarr's queue.
+        album: The album it was loaded for.
+        rows: What Lidarr proposes for an import by hand, one row for each file.
+        tracks: The songs of the edition that Lidarr proposes.
+    """
+    reason = strong_reason(item, rows)
+    if reason or not rows:
+        return reason or "it holds no songs"
+    if any(len(row.get("tracks") or []) != 1 for row in rows) \
+            or len({row["tracks"][0]["id"] for row in rows}) < len(rows):
+        return "not every file is exactly one song"
+    if {(row.get("album") or {}).get("id") for row in rows} != {album["id"]} \
+            or len({row.get("albumReleaseId") for row in rows}) != 1:
+        return "it holds another album, or several editions"
+    lossy = {row["quality"]["quality"]["name"] for row in rows} - LOSSLESS
+    if lossy or len(rows) < FEWEST_SONGS:
+        return f"not lossless: {', '.join(sorted(lossy))}" if lossy else f"{len(rows)} songs are too few to be sure"
+    lengths = [(seconds_of((row.get("audioTags") or {}).get("duration")),
+                (row["tracks"][0].get("duration") or 0) / 1000) for row in rows]
+    if not all(length and wanted for length, wanted in lengths):
+        return "the length of a song is unknown"
+    far = [abs(length - wanted) for length, wanted in lengths if abs(length - wanted) > SECONDS_APART]
+    if far:
+        return f"{len(far)} of {len(rows)} songs differ in length, by up to {max(far):.0f} s"
+    word = other_version(item, album, rows)
+    return f"its names say {word!r}" if word else missing_songs(rows, album, tracks)
+
+
+def obstacle(api, album, rows=()):
+    """Return what forbids an import into this album whatever the download holds, or None."""
+    if not album["monitored"]:
+        return "the album is not wished"
+    # An import by hand replaces all files of the album, so there must be none. Nor does Lidarr look for room there.
+    if api.get("trackfile", albumId=album["id"]):
+        return "the album has files already"
+    folder = album["artist"]["path"].rstrip("/") + "/"
+    if any(entry["path"].startswith(folder) for entry in api.get("trackfile", unmapped="true")):
+        return f"files without a song lie in {folder}"
+    limits = api.get("config/mediamanagement")
+    need = sum(row.get("size") or 0 for row in rows) + (limits["minimumFreeSpaceWhenImporting"] << 20)
+    free = [root.get("freeSpace") for root in api.get("rootfolder")
+            if folder.startswith(root["path"].rstrip("/") + "/")]
+    if not limits["skipFreeSpaceCheckWhenImporting"] and free and free[0] is not None and free[0] < need:
+        return "the disk has not enough room"
+    return None
+
+
+def import_refused(lidarr, report, write, imported):
+    """Import finished downloads that Lidarr refused although they are right beyond doubt.
+
+    Args:
+        lidarr: The Lidarr app.
+        report: Collects the notes and findings.
+        write: False only tells what would come in.
+        imported: The set that collects the ids of the imported downloads.
+    """
+    api, downloads = lidarr.api, collections.defaultdict(list)
+    for item in api.get("queue", page=1, pageSize=1000)["records"]:
+        if item.get("trackedDownloadState") == "importFailed" and item.get("downloadId"):
+            downloads[item["downloadId"]].append(item)
+    begin = time.monotonic()
+    for index, items in enumerate(downloads.values()):
+        if time.monotonic() - begin > LAST_REFUSED:
+            report.note(f"{len(downloads) - index} refused downloads wait for the next run")
+            break
+        if len(items) > 1 or not items[0].get("albumId"):
+            report.note(f"refused download {items[0]['title']!r} stays out: it is not for one album")
+            continue
+        try:
+            if judge_refused(lidarr, items[0], report, write):
+                imported.add(items[0]["downloadId"])
+        except (Fail, LookupError, TypeError, ValueError) as exc:
+            # One odd download must not stop the others.
+            text = exc.message if isinstance(exc, Fail) else type(exc).__name__
+            report.finding(f"refused download {items[0]['title']!r}: {text}")
+
+
+def judge_refused(lidarr, item, report, write):
+    """Import one refused download, or say why it stays out.
+
+    Returns:
+        True when it was imported.
+    """
+    api, number = lidarr.api, item["downloadId"]
+    album = api.get(f"album/{item['albumId']}")
+    label = f"{album['artist']['artistName']} - {album['title']}"
+    rows, tracks, edition = [], [], None
+    # What Lidarr says comes first, because reading the files can take minutes.
+    reason = strong_reason(item) or obstacle(api, album)
+    if not reason:
+        rows = api.call("GET", "manualimport", timeout=IMPORT_TIMEOUT, params={
+            "downloadId": number, "filterExistingFiles": "false", "replaceExistingFiles": "true"}) or []
+        edition = rows[0].get("albumReleaseId") if rows else None
+        tracks = api.get("track", albumReleaseId=edition) if edition else []
+        reason = doubt(item, album, rows, tracks) or obstacle(api, album, rows)
+    # The newest event comes first.
+    events = api.get("history", page=1, pageSize=1000, downloadId=number)["records"]
+    grab = next((index for index, event in enumerate(events) if event["eventType"] == "grabbed"), len(events))
+    if reason:
+        came = sum(event["eventType"] == "trackFileImported" for event in events[:grab])
+        if came and api.get("trackfile", albumId=album["id"]):
+            # No search looks for an album with files, so nobody would notice the rest.
+            report.finding(f"{label}: only {came} files of a download came in; {reason}")
+        else:
+            report.note(f"refused download of {label} stays out: {reason}")
+        return False
+    count = f"{len(rows)} of {len(tracks)} songs"
+    if not write:
+        report.note(f"refused download of {label} would be imported: {count}")
+        return False
+    group = (events[grab].get("data") or {}).get("releaseGroup") if grab < len(events) else None
+    lidarr.run_command("ManualImport", IMPORT_TIMEOUT, importMode="auto", replaceExistingFiles=True, files=[{
+        "path": row["path"], "artistId": album["artistId"], "albumId": album["id"], "albumReleaseId": edition,
+        "trackIds": [row["tracks"][0]["id"]], "quality": row["quality"], "downloadId": number,
+        "indexerFlags": row.get("indexerFlags") or 0, "releaseGroup": group or "",
+        # Otherwise Lidarr would pin the edition of the album for good.
+        "disableReleaseSwitching": False} for row in rows])
+    came = len(api.get("trackfile", albumId=album["id"]))
+    if came < len(rows):
+        # Without the artist's name, because no accept entry may hide it.
+        report.finding(f"{label}: only {came} files of a download came in, of {len(rows)}")
+        return False
+    log(f"IMPORT {label}: {count}, which Lidarr had refused")
+    return True
 
 
 # -- restore ----------------------------------------------------------------------------------------
@@ -1934,8 +2141,6 @@ def run(args, now):
             check_artists(artists, root_folder, report)
             check_imports(lidarr, artists, now, report)
             check_unknown_files(lidarr, report)
-            if weekly:
-                check_stuck(lidarr, now, report)
             list_only(artists, store, now, report)
             if plex:
                 attempt(check_plex, plex, artists, root, now, report, write)
@@ -1943,7 +2148,12 @@ def run(args, now):
             if write and search.get("enabled") and ready:
                 search_albums(lidarr, artists, search["albumsPerRun"], root_folder["defaultQualityProfile"], now,
                               report)
+            imported = set()
+            if desired.get("importRefused"):
+                # After the checks, because the next run looks at tags, cover and Plex of what is new.
+                attempt(import_refused, lidarr, report, write and ready, imported)
             if weekly:
+                check_stuck(lidarr, now, report, imported)
                 # After the searches, because they try a blocked indexer again.
                 check_indexers(lidarr, report)
             report.unused_accepts()

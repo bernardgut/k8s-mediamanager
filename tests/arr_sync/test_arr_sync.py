@@ -46,7 +46,7 @@ class FakeApi:
         self.table = table
         self.calls = []
 
-    def call(self, method, path, body=None, params=None, headers=None):
+    def call(self, method, path, body=None, params=None, headers=None, timeout=None):
         """Return the answer for (method, path), calling it when it is a function."""
         self.calls.append((method, path, copy.deepcopy(body), params))
         answer = self.table.get((method, path), self.table.get(path) if method == "GET" else None)
@@ -90,6 +90,26 @@ def artist(name="A", albums=(), number=1, **changes):
     values = {"monitored": True, "new_items": "none", "quality_profile": "Lossless", "metadata_profile": "Standard",
               **changes}
     return arr_sync.Artist(number, f"artist-{name}", name, albums=list(albums), **values)
+
+
+def box(cds=2, songs=5, extra='7" Vinyl', extra_songs=4):
+    """Return (queue item, album, rows, tracks) of a box whose last disc no download holds."""
+    media = ["CD"] * cds + ([extra] if extra else [])
+    tracks = [{"id": 100 * disc + song, "mediumNumber": disc, "duration": 200000 + song, "title": f"Song {disc}-{song}"}
+              for disc, kind in enumerate(media, 1) for song in range(1, (songs if disc <= cds else extra_songs) + 1)]
+    album_ = {"id": 7, "artistId": 3, "title": "The Box", "monitored": True,
+              "artist": {"artistName": "Band", "path": "/music/Band"}, "releases": [
+        {"id": 70, "media": [{"mediumNumber": 1, "mediumFormat": "CD"}]},
+        {"id": 71, "media": [{"mediumNumber": disc, "mediumFormat": kind} for disc, kind in enumerate(media, 1)]}]}
+    rows = [{"path": f"/downloads/{track['id']}.flac", "album": {"id": 7}, "albumReleaseId": 71, "tracks": [track],
+             "quality": {"quality": {"id": 6, "name": "FLAC"}}, "size": 30 << 20,
+             "audioTags": {"duration": "00:03:20.4000000", "title": track["title"], "albumTitle": "The Box"},
+             "indexerFlags": 0, "rejections": [{"reason": "Has missing tracks", "type": "permanent"}]}
+            for track in tracks if track["mediumNumber"] <= cds]
+    item = {"title": "Band - The Box [FLAC]", "downloadId": "ABC", "albumId": 7, "trackedDownloadState": "importFailed",
+            "statusMessages": [{"title": "One or more tracks expected in this release were not imported",
+                                "messages": []}, {"title": "101.flac", "messages": ["Has missing tracks"]}]}
+    return item, album_, rows, tracks
 
 
 class Base(unittest.TestCase):
@@ -892,7 +912,8 @@ class ChecksTest(Base):
 
     def test_stuck_downloads(self):
         """An old download counts, and one that Lidarr did not start itself when its import waits."""
-        queue = {"records": [{"title": "old", "added": (NOW - 4 * DAY).isoformat(), "status": "warning"},
+        queue = {"records": [{"title": "old", "added": (NOW - 4 * DAY).isoformat(), "status": "warning",
+                              "downloadId": "OLD"},
                              {"title": "new", "added": (NOW - DAY).isoformat(), "trackedDownloadState": "importFailed"},
                              {"title": "pending release"},
                              {"title": "by hand", "trackedDownloadState": "importBlocked"}]}
@@ -901,6 +922,219 @@ class ChecksTest(Base):
         self.assertEqual([finding.text for finding in report.findings],
                          ["download 'old' is in the queue since 2027-01-29 (warning)",
                           "download 'by hand' was added by hand and waits for its import"])
+        report = arr_sync.Report()
+        captured(arr_sync.check_stuck, app, NOW, report, {"OLD"})
+        self.assertEqual(len(report.findings), 1, "a download that this run has imported does not count")
+
+    def test_what_keeps_a_refused_download_out(self):
+        """One wrong thing is enough; without it the same download is right beyond doubt."""
+        def rows_with(**changes):
+            return lambda parts: [row.update(copy.deepcopy(changes)) for row in parts[2][:1]]
+
+        def far(parts):
+            parts[2][3]["audioTags"] = {"duration": "00:03:46.4010000"}
+            parts[2][4]["audioTags"] = {"duration": "00:03:17.9000000"}
+        cases = [
+            (lambda parts: None, None),
+            (lambda parts: parts[2][0]["rejections"].append({
+                "reason": "Worst track match: 56.1 % vs 60 % [track title]"}), None),
+            (lambda parts: parts[2].clear(), "it holds no songs"),
+            (rows_with(rejections=[{"reason": "Not enough free space"}]), "Lidarr says 'Not enough free space'"),
+            (rows_with(rejections=[{"reason": "Album match is not close enough: 72.3 % vs 80 % [tracks]"}]),
+             "Lidarr says 'Album match is not close enough: 72.3 % vs 80 % [tracks]'"),
+            (rows_with(rejections=[{"reason": "Worst track match: 37.0 % vs 60 % [track title, recording id]"}]),
+             "Lidarr says 'Worst track match: 37.0 % vs 60 % [track title, recording id]'"),
+            (lambda parts: parts[0]["statusMessages"].append({"title": "x", "messages": ["Has unmatched tracks"]}),
+             "Lidarr says 'Has unmatched tracks'"),
+            (rows_with(tracks=[]), "not every file is exactly one song"),
+            (rows_with(tracks=[{"id": 101}, {"id": 102}]), "not every file is exactly one song"),
+            (lambda parts: parts[2][1].update(tracks=parts[2][0]["tracks"]), "not every file is exactly one song"),
+            (rows_with(album={"id": 8}), "it holds another album, or several editions"),
+            (rows_with(album=None), "it holds another album, or several editions"),
+            (rows_with(albumReleaseId=70), "it holds another album, or several editions"),
+            (rows_with(quality={"quality": {"name": "MP3-320"}}), "not lossless: MP3-320"),
+            (lambda parts: parts[2].__delitem__(slice(3, None)), "3 songs are too few to be sure"),
+            (rows_with(audioTags=None), "the length of a song is unknown"),
+            (rows_with(audioTags={"duration": "00:00:00"}), "the length of a song is unknown"),
+            (lambda parts: parts[2][2]["tracks"][0].update(duration=0), "the length of a song is unknown"),
+            (far, "2 of 10 songs differ in length, by up to 26 s"),
+            (lambda parts: parts[2][4]["audioTags"].update(title="Song 1-5 (Instrumental)"),
+             "its names say 'instrumental'"),
+            (lambda parts: parts[2][4]["audioTags"].update(title="Song 1-5 (feat. Somebody) [Remastered]"), None),
+            (lambda parts: parts[2][0]["audioTags"].update(albumTitle="The Box - Acapella"),
+             "its names say 'acapella'"),
+            (lambda parts: parts[0].update(title="Band - The Box (Karaoke Version) [FLAC]"),
+             "its names say 'karaoke'"),
+            (lambda parts: (parts[0].update(title="Band - A Tribute [FLAC]"),
+                            parts[1].update(title="A Tribute")), None),
+            (lambda parts: (parts[2][0]["audioTags"].update(title="Song (Instrumental)"),
+                            parts[2][0]["tracks"][0].update(title="Song (instrumental)")), None),
+            (lambda parts: [track.update(title=f"{track['title']} (instrumental)") for track in parts[3]],
+             "its names say 'instrumental'"),
+            (lambda parts: (parts[0].update(title="Band - The Box (Instrumentals) [FLAC]"),
+                            parts[1]["releases"][1].update(disambiguation="instrumental")),
+             "its names say 'instrumental'"),
+            (lambda parts: parts[0].update(title="Band - The Box (Clean) [FLAC]"), "its names say 'clean'"),
+            (lambda parts: parts[0].update(title="Clean Bandit - The Box [FLAC]"), None),
+            (lambda parts: parts[2].pop(), "1 of 5 songs of disc 2 are missing"),
+            (lambda parts: parts[2].__delitem__(slice(5, None)), "disc 2 (CD) is missing"),
+            (lambda parts: parts[1]["releases"][1]["media"].pop(), "disc 3 (unknown) is missing"),
+            (lambda parts: parts[3].clear(), "Lidarr does not tell the songs of the edition"),
+        ]
+        for number, (change, expected) in enumerate(cases):
+            with self.subTest(case=number, expected=expected):
+                parts = box()
+                change(parts)
+                self.assertEqual(arr_sync.doubt(*parts), expected)
+        for kind, expected in (("DVD-Video", None), ("Blu-ray", None), ('12" Vinyl', None),
+                               ("Cassette", "disc 3 (Cassette) is missing"),
+                               ("Digital Media", "disc 3 (Digital Media) is missing")):
+            self.assertEqual(arr_sync.doubt(*box(extra=kind)), expected)
+        self.assertIsNone(arr_sync.doubt(*box(cds=1, songs=4, extra=None)), "an album without anything missing")
+
+    def test_half_an_album_does_not_pass_for_one_without_its_vinyl(self):
+        """Lidarr may propose the vinyl edition for the first CD of two."""
+        for first, second, songs, more, expected in (
+                ("CD", "CD", 13, 13, "disc 2 (CD) is missing"),
+                ('12" Vinyl', '12" Vinyl', 13, 13, "disc 2 is missing, and the edition is not clear"),
+                ('12" Vinyl', '12" Vinyl', 13, 5, "disc 2 is missing, and the edition is not clear"),
+                ("DVD-Video", "DVD-Video", 13, 5, "disc 2 is missing, and the edition is not clear"),
+                ("CD", '12" Vinyl', 4, 10, "disc 2 is missing, and the edition is not clear"),
+                ("CD", "DVD-Video", 13, 12, None), ('12" Vinyl', None, 13, 0, None)):
+            with self.subTest(first=first, second=second, songs=songs, more=more):
+                parts = box(cds=1, songs=songs, extra=second, extra_songs=more)
+                parts[1]["releases"][1]["media"][0]["mediumFormat"] = first
+                self.assertEqual(arr_sync.doubt(*parts), expected)
+
+    def refused(self, parts, write=True, files=None, queue=None, status="completed", **table):
+        """Run import_refused on one download and return (commands, calls, findings, text).
+
+        `files` are the files of the album at each question, by default none before the import and all after it.
+        `self.imported` keeps the ids of the imported downloads.
+        """
+        item, album_, rows, tracks = parts
+        answers = iter(files or [[], [], rows])
+        app = fake_arr({"queue": {"records": [item] if queue is None else queue}, "album/7": album_,
+                        "trackfile": lambda body, params: [] if "unmapped" in params else next(answers),
+                        "manualimport": rows, "track": tracks, "rootfolder": [{"path": "/music", "freeSpace": 9 << 30}],
+                        "config/mediamanagement": {"skipFreeSpaceCheckWhenImporting": False,
+                                                   "minimumFreeSpaceWhenImporting": 2048},
+                        "history": {"records": [{"eventType": "albumImportIncomplete", "data": {}},
+                                                {"eventType": "grabbed", "data": {"releaseGroup": "GRP"}}]},
+                        ("POST", "command"): {"id": 5, "status": status}, **table})
+        report, self.imported = arr_sync.Report([{"artist": "Band", "reason": "x"}]), set()
+        text = captured(arr_sync.import_refused, app, report, write, self.imported)[1]
+        commands = [body for method, path, body, _ in app.api.calls if (method, path) == ("POST", "command")]
+        return commands, app.api.calls, [finding.text for finding in report.findings], text
+
+    def test_a_refused_download_that_is_right_is_imported(self):
+        """The files go in as Lidarr proposed them, and the edition stays free."""
+        commands, calls, findings, text = self.refused(box())
+        self.assertIn("IMPORT Band - The Box: 10 of 14 songs, which Lidarr had refused", text)
+        self.assertEqual((findings, self.imported), ([], {"ABC"}))
+        command, = commands
+        self.assertEqual({key: command[key] for key in ("name", "importMode", "replaceExistingFiles")},
+                         {"name": "ManualImport", "importMode": "auto", "replaceExistingFiles": True})
+        self.assertEqual(command["files"][0], {
+            "path": "/downloads/101.flac", "artistId": 3, "albumId": 7, "albumReleaseId": 71, "trackIds": [101],
+            "quality": {"quality": {"id": 6, "name": "FLAC"}}, "downloadId": "ABC", "indexerFlags": 0,
+            "releaseGroup": "GRP", "disableReleaseSwitching": False})
+        self.assertEqual(len(command["files"]), 10)
+        asked = {path: params for method, path, _, params in calls if method == "GET"}
+        self.assertEqual(asked["manualimport"], {
+            "downloadId": "ABC", "filterExistingFiles": "false", "replaceExistingFiles": "true"})
+        self.assertEqual(asked["track"], {"albumReleaseId": 71})
+
+    def test_a_refused_download_is_left_alone(self):
+        """Nothing is written in plan, with a doubt, over existing files, or for another state."""
+        commands, _, findings, text = self.refused(box(), write=False)
+        self.assertEqual((commands, findings), ([], []))
+        self.assertIn("refused download of Band - The Box would be imported: 10 of 14 songs", text)
+        parts = box()
+        parts[2].pop()
+        commands, _, findings, text = self.refused(parts)
+        self.assertEqual((commands, findings), ([], []))
+        self.assertIn("refused download of Band - The Box stays out: 1 of 5 songs of disc 2 are missing", text)
+        parts = box()
+        parts[0]["statusMessages"].append({"title": "x", "messages": ["Has unmatched tracks"]})
+        for reason, parts, files in (("the album has files already", box(), [[{"id": 1}]]),
+                                     ("Lidarr says 'Has unmatched tracks'", parts, None)):
+            commands, calls, findings, text = self.refused(parts, files=files)
+            self.assertEqual((commands, findings, self.imported), ([], [], set()))
+            self.assertIn(f"refused download of Band - The Box stays out: {reason}", text)
+            self.assertNotIn("manualimport", [path for _, path, *_ in calls], "its files are not even read")
+        commands, _, _, text = self.refused(box(), files=[[], [{"id": 1}]])
+        self.assertEqual(commands, [], "files that came while the download was read")
+        self.assertIn("stays out: the album has files already", text)
+        item = box()[0]
+        for queue, expected in (([{**item, "trackedDownloadState": "importPending"}], ""), ([], ""),
+                                ([item, {**item, "albumId": 8}], "it is not for one album"),
+                                ([{**item, "albumId": None}], "it is not for one album")):
+            commands, _, _, text = self.refused(box(), queue=queue)
+            self.assertEqual(commands, [])
+            self.assertIn(expected, text)
+
+    def test_what_forbids_an_import_whatever_is_in_the_download(self):
+        """The wish, files that lost their song, and the room on the disk."""
+        parts = box()
+        parts[1]["monitored"] = False
+        commands, _, _, text = self.refused(parts)
+        self.assertEqual(commands, [])
+        self.assertIn("stays out: the album is not wished", text)
+        for path, count in (("/music/Band/Old/1.flac", 0), ("/music/Bandits/Old/1.flac", 1)):
+            answers = iter([[], [], box()[2]])
+            commands, _, _, text = self.refused(box(), trackfile=lambda body, params, path=path, answers=answers:
+                                                [{"path": path}] if "unmapped" in params else next(answers))
+            self.assertEqual(len(commands), count, text)
+        for free, skip, count in ((2 << 30, False, 0), (2 << 30, True, 1), (3 << 30, False, 1), (None, False, 1)):
+            commands, _, _, text = self.refused(box(), **{
+                "rootfolder": [{"path": "/other", "freeSpace": 0}, {"path": "/music/", "freeSpace": free}],
+                "config/mediamanagement": {"skipFreeSpaceCheckWhenImporting": skip,
+                                           "minimumFreeSpaceWhenImporting": 2048}})
+            self.assertEqual(len(commands), count, text)
+
+    def test_one_odd_download_does_not_stop_the_others(self):
+        """It is a finding, because nobody would look at it otherwise."""
+        item = box()[0]
+        queue = [{**item, "title": "gone", "downloadId": "X", "albumId": 8}, item]
+        for answer, expected in ((arr_sync.HttpError(404, "lidarr: 404"), "lidarr: 404"), (None, "TypeError"),
+                                 ({}, "KeyError")):
+            commands, _, findings, _ = self.refused(box(), queue=queue, **{"album/8": answer})
+            self.assertEqual((len(commands), findings), (1, [f"refused download 'gone': {expected}"]))
+        _, _, findings, _ = self.refused(box(), status="failed")
+        self.assertEqual((findings, self.imported),
+                         (["refused download 'Band - The Box [FLAC]': lidarr: ManualImport ended as failed"], set()))
+
+    def test_slow_downloads_wait_for_the_next_run(self):
+        """The Job has an end, and its summary comes last."""
+        clock = iter([0, 0, arr_sync.LAST_REFUSED + 1])
+        item = box()[0]
+        queue = [{**item, "albumId": None, "title": str(number), "downloadId": str(number)} for number in range(3)]
+        with mock.patch.object(arr_sync.time, "monotonic", lambda: next(clock)):
+            _, _, _, text = self.refused(box(), queue=queue)
+        self.assertEqual(text.count("stays out"), 1)
+        self.assertIn("NOTE 2 refused downloads wait for the next run", text)
+
+    def test_an_import_that_loses_files_is_a_finding(self):
+        """Lidarr calls a command completed even if it could not copy every file, and no search finds the rest."""
+        parts = box()
+        _, _, findings, text = self.refused(parts, files=[[], [], parts[2][:7]])
+        self.assertEqual(findings, ["Band - The Box: only 7 files of a download came in, of 10"])
+        self.assertNotIn("IMPORT", text)
+        self.assertEqual(self.imported, set())
+        came, grab = [{"eventType": "trackFileImported"}] * 7, [{"eventType": "grabbed", "data": {}}]
+        for events, there, expected in ((came + grab, 7, 1), (grab + came, 7, 0), (came + grab, 0, 0), (came, 7, 1)):
+            files = [[{"id": 1}] * there, [{"id": 1}] * there, parts[2]]
+            commands, _, findings, text = self.refused(box(), files=files, history={"records": events})
+            only = "Band - The Box: only 7 files of a download came in; the album has files already"
+            self.assertEqual(findings, [only] * expected, text)
+            self.assertEqual(len(commands), not there, "without files the next run tries again")
+
+    def test_lengths_are_read(self):
+        """Lidarr writes them with seven decimals, or none."""
+        for text, expected in (("00:04:05.5000000", 245.5), ("01:00:00", 3600), ("", None), (None, None),
+                               ("4:05", None)):
+            self.assertEqual(arr_sync.seconds_of(text), expected)
 
     def test_blocked_indexers(self):
         """Only an indexer that stays blocked counts."""
@@ -1315,7 +1549,8 @@ class RunTest(Base):
             "identity": changes.get("identity"), "library/sections": {
                 "MediaContainer": {"size": len(sections), "Directory": sections}}})
         key = {"$file": "/arr-secrets/key"}
-        state = {"schema": 1, "search": {"enabled": changes.get("search", True), "albumsPerRun": 7}, "lidarr": {
+        state = {"schema": 1, "search": {"enabled": changes.get("search", True), "albumsPerRun": 7},
+                 "importRefused": changes.get("refused", False), "lidarr": {
             "url": "http://lidarr", "version": "4.0", "apiKey": key, "config": {"naming": {"renameTracks": True}},
             "rootfolder": {"/music": {"name": "music", "defaultQualityProfile": "Lossless",
                                       "defaultMetadataProfile": "Standard", "defaultMonitorOption": "none",
@@ -1374,6 +1609,19 @@ class RunTest(Base):
         for days, called in ((0, True), (1, False), (6, False)):
             self.run_mode("apply", days_ahead=days)
             self.assertEqual((self.stuck.called, self.indexers.called), (called, called), days)
+
+    def test_refused_downloads_come_in_only_with_plex(self):
+        """Without it, and in plan, they are only named; the weekly look leaves out what has just come in."""
+        def judge(_, report, write, imported):
+            self.assertIsInstance(report, arr_sync.Report)
+            imported.update({"ABC"} if write else ())
+        silent = arr_sync.HttpError(0, "plex: no answer")
+        for mode, changes, write in (("apply", {"refused": False}, None), ("apply", {}, True), ("plan", {}, False),
+                                     ("apply", {"identity": silent}, False)):
+            with mock.patch.object(arr_sync, "import_refused", side_effect=judge) as step:
+                self.run_mode(mode, **{"refused": True, "days_ahead": 0, **changes})
+            self.assertEqual(step.call_args and step.call_args[0][2], write)
+            self.assertEqual(self.stuck.call_args[0][3], {"ABC"} if write else set())
 
     def test_plan_writes_nothing(self):
         """No request that changes something, no copy, no search."""

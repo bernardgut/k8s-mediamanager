@@ -1225,6 +1225,9 @@ arrSync:
   search:
     enabled: false
     albumsPerRun: 7
+  # Imports a finished download that Lidarr refused although it is right beyond doubt; needs mode apply. The rule, and what
+  # Cleanuparr needs for it: README, arr-sync.
+  importRefused: false
   # Known deviations that must not fail the run: {artist: ..., reason: ...} for the options of an artist, {folder:
   # /music/..., reason: ...} for one album.
   accept: []
