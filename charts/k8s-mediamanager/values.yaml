@@ -1013,6 +1013,8 @@ bookorbit:
         folders: [/library/comics/us]
         organizationMode: book_per_file
         fileNamingPattern: "<{series}/>{originalFilename}"
+        # The folder names the series: some files name only the franchise, which would tear a series apart.
+        metadataPrecedence: [regex, embedded, opfFile]
         # Series and number from <Series>/<Series> 012.cbz; the preset brings its own rules, the API wants one.
         regexMetadata: {preset: folder_series, rules: [{pattern: '^(?<series>[^/]+)/', flags: u}]}
         metadata:

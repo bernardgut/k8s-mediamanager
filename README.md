@@ -432,6 +432,10 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.16.1: in the library *Comics*, the folder now names the series and no longer the file, because some files
+name only the franchise. Comics that are there already keep theirs until you press *Apply rules to existing books* in the
+settings of the library.
+
 Upgrading to 2.16.0: the manga job begins at most two new series in one run (`manga.newPerRun`). New and off by default: a
 job that fetches [US comics](#us-comics) (`comics.enabled`).
 
