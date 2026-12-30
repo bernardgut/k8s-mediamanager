@@ -785,6 +785,7 @@ class MangaTest(unittest.TestCase):
     def test_other_spellings_of_the_name(self):
         """They stand in the title, or in the name of the only archive, or all volumes agree on one."""
         for title, archive, name in (("ダンダダン 第01-02巻 [Dan Dadan vol 01-02]", "x.rar", "Dan Dadan"), ("ダンダダン 第01-02巻", "DLRAW.AC_Danda-Dan vol 01-02.rar", "Danda-Dan"),
+                                     ("ダンダダン 第01-02巻", "DLRAW.AC_Danda-Dan.rar", "Danda-Dan"),
                                      ("ダンダダン 第01-02巻", "x.rar", "")):
             with self.subTest(title=title, archive=archive):
                 self.box.releases.clear()
@@ -862,6 +863,22 @@ class MangaTest(unittest.TestCase):
                 series = manga.Original(self.DANDADAN, pathlib.Path("/none"))
                 found = series.packs(files(rows), series.promised(f"ダンダダン {title}"))
                 self.assertEqual({number: source(parts) for number, parts in found.items()}, volumes)
+
+    def test_what_a_title_tells(self):
+        """The first range is the offer, and all of them are promised; spellings hold for the release that has them."""
+        series = manga.Original(self.DANDADAN, pathlib.Path("/none"))
+        self.assertEqual(series.offers("ダンダダン 第01-14巻 [Gaiden vol 01-02]"), (1, 14))
+        self.assertEqual(series.promised("ダンダダン 第01-02巻 + 第05巻 [Danda vol 01-05]"), {1, 2, 3, 4, 5})
+        self.assertEqual(series.promised("ダンダダン 第01-02巻 + 第05巻"), {1, 2, 5})
+        files = [{"index": number, "name": f"P/{name}.rar", "size": 1} for number, name in enumerate(("Dandadan v01", "Danda v02"))]
+        self.assertEqual(series.packs(files, {1, 2}).keys(), {1})
+
+    def test_a_volume_that_is_there_twice(self):
+        """An archive of its own is linked, and the pictures beside it stay where they are."""
+        self.offer("ダンダダン 第01巻", {**under("P/ダンダダン 第01巻", pictures()), "P/ダンダダン 第01巻.zip": b"book"})
+        self.assertIn("1 of 13 files", self.run_job(self.DANDADAN))
+        path = self.root / "library" / f"{self.SET} v01.cbz"
+        self.assertEqual((path.read_text(), path.stat().st_nlink), ("book", 2))
 
     def test_a_side_story_in_the_same_pack(self):
         """It has the name of the series and more words, the same numbers and more pages."""
@@ -1009,6 +1026,35 @@ class MangaTest(unittest.TestCase):
                 pages = [{"name": name, "size": size} for size, name in enumerate(names)]
                 self.assertEqual([page["name"] for page in manga.in_order(pages[::-1])], names)
 
+    def test_the_name_of_an_inner_pack_decides_about_plain_numbers(self):
+        """In a pack of two volumes eight numbered folders are chapters, whatever the title of the release promises."""
+        chapters = {name: data for number in range(1, 9) for name, data in under(f"{number:03}", pictures()).items()}
+        self.offer("ダンダダン 第01-09巻", {"P/Dandadan v03-04.rar": rar(chapters), "P/ダンダダン 第01巻.zip": b"one"})
+        self.assertIn("no v03-04 in", self.run_job(self.DANDADAN))
+        self.assertEqual(self.library(), [f"{self.SET} v01.cbz"])
+
+    def test_the_lists_of_the_programs(self):
+        """Folders are no files, and an error of the disk is something else than one in a pack."""
+        path = self.root / "x"
+        for archive in (rar(self.two()), seven(self.two())):
+            path.write_bytes(archive)
+            self.assertEqual([file["name"] for file in manga.unpacked(path, "x").files], list(self.two()))
+        errors = OSError(errno.ENOSPC, "full"), OSError(errno.EINVAL, "wrong offset"), OSError("cut"), ValueError("odd")
+        self.assertEqual([manga.full(error) for error in errors], [True, False, False, False])
+
+    def test_where_and_how_long_volumes_are_made(self):
+        """On the volume of the library, and each volume has the full time."""
+        self.offer("ダンダダン 第01-02巻", {"Dandadan vol 01-02.rar": rar(self.two())})
+        copy, places, times = manga.Binder._copy, set(), []
+
+        def watched(binder, stream, out):
+            places.add(binder.scratch.parent)
+            copy(binder, stream, out)
+
+        with unittest.mock.patch.object(manga.Binder, "_copy", watched), unittest.mock.patch.object(manga.signal, "alarm", times.append):
+            self.run_job(self.DANDADAN)
+        self.assertEqual((places, times), ({self.root / "downloads/manga"}, [manga.PATIENCE] * 3 + [0]))
+
     def test_a_7z_archive(self):
         """Another program with another list."""
         self.offer("ダンダダン 第01-02巻", {"Dandadan vol 01-02.7z": seven(self.two())})
@@ -1118,6 +1164,10 @@ class MangaTest(unittest.TestCase):
         path.unlink()
         self.run_job(self.DANDADAN)
         self.assertEqual(self.library(), [])
+        self.box.commands.clear()
+        with unittest.mock.patch.dict(file, priority=0):
+            self.assertIn("fetching v01 too from", self.run_job(self.DANDADAN), "somebody has left out one picture")
+        self.assertEqual([fields["id"] for fields in self.box.did("filePrio")], [str(file["index"])])
         path.write_bytes(content)
         self.run_job(self.DANDADAN)
         self.assertEqual(len(self.comic(1)), 12)
