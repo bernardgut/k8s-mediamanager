@@ -1025,6 +1025,8 @@ bookorbit:
         folders: [/library/comics/manga]
         organizationMode: book_per_file
         fileNamingPattern: "<{series}/>{originalFilename}"
+        # The folder names the series: inside of the files, a Japanese set has the same name as the English one.
+        metadataPrecedence: [regex, embedded, opfFile]
         regexMetadata: {preset: folder_series, rules: [{pattern: '^(?<series>[^/]+)/', flags: u}]}
         metadata:
           providers: [mangabaka, comicvine]
@@ -1086,6 +1088,9 @@ bookRequests:
 
   # The library that Bindery fills. Requests for another one wait for a person.
   library: Books
+  # Languages whose books come in the original and in English, as ISO 639-2/B codes such as fre and ger, or [any]. Empty:
+  # only the edition that somebody asks for.
+  originals: []
   intervalSeconds: 60
   # How many requests Bindery takes per day (UTC) without an administrator, 1 to 10000.
   perDay: 100
@@ -1119,17 +1124,29 @@ manga:
   #     search: Shingeki no Kyojin     # words to search for; by default the name
   #   - name: Gantz
   #     edition: Omnibus Edition       # only this edition; without it, titles that name one are left out
+  #   - name: Detective Conan
+  #     names: [Case Closed]
+  #     search: Case Closed
+  #     original: 名探偵コナン           # the Japanese title, for a second set of volumes, "Detective Conan (Japanese)"
   series: []
 
   # The site whose feed is searched: Nyaa.si, or a copy of it with the same feed.
   url: https://nyaa.si
   minSeeders: 3
-  # How many series without any volume a run begins at most; each can bring 20 GiB, and there are four runs a day.
+  # How many new sets of volumes a run begins at most, English or Japanese; each can bring 20 GiB, and there are four runs
+  # a day.
   newPerRun: 2
   # A download that has stood still for so many days makes room for another release, if there is one.
   giveUpDays: 3
   # How long a run waits for its downloads; the next run files what arrives later.
   waitMinutes: 30
+
+  # By default global.pythonImage. A series with original needs an image with python3, unrar and 7zz, and then the default
+  # is that of qBittorrent, which has them.
+  image:
+    repository: ""
+    tag: ""
+    pullPolicy: IfNotPresent
 
   # Volume and folder of the library, which BookOrbit must show too. The mount holds the downloads as well, for hardlinks.
   dataVolume: ""
@@ -1147,7 +1164,8 @@ manga:
       memory: "32Mi"
     limits:
       cpu: "500m"
-      memory: "128Mi"
+      # The programs that open packs take most of it.
+      memory: "1Gi"
   nodeSelector: {}
 
 # ──────────────────────────────────────────────────────────────────────────────

@@ -17,6 +17,7 @@ set:
   manga.series:
     - name: Berserk
     - {name: "86", names: [Eighty-Six], search: eighty six, from: 3, edition: Deluxe}
+    - {name: Detective Conan, original: 名探偵コナン}
 tests:
   - it: stays out by default
     set:
@@ -74,6 +75,10 @@ tests:
                     "Eighty-Six"
                   ],
                   "search": "eighty six"
+                },
+                {
+                  "name": "Detective Conan",
+                  "original": "名探偵コナン"
                 }
               ],
               "url": "https://nyaa.si",
@@ -105,6 +110,28 @@ tests:
           path: spec.jobTemplate.spec.template.spec.volumes
           content: {name: qbittorrent, secret: {secretName: kmm-k8s-mediamanager-qbittorrent-auth, defaultMode: 288, items: [{key: webui_password, path: webui_password}]}}
       - equal: {path: spec.jobTemplate.spec.template.spec.nodeSelector, value: {disk: big}}
+  - it: runs in the image of qBittorrent, which has the programs for packs of Japanese volumes
+    template: templates/manga/cronjob.yaml
+    set:
+      qbittorrent.image: {repository: registry.example.org/qbittorrent, tag: "5.3.0", pullPolicy: Never}
+    asserts:
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].image', value: "registry.example.org/qbittorrent:5.3.0"}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].imagePullPolicy', value: Never}
+  - it: needs only Python for English volumes, also with the values of an older chart
+    template: templates/manga/cronjob.yaml
+    set:
+      global.pythonImage.tag: 3.99-alpine
+      manga.series: [{name: Berserk}]
+      manga.image: null
+    asserts:
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].image', value: "docker.io/library/python:3.99-alpine"}
+  - it: takes an image of its own
+    template: templates/manga/cronjob.yaml
+    set:
+      manga.image: {repository: registry.example.org/tools, tag: "1"}
+    asserts:
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].image', value: "registry.example.org/tools:1"}
+      - equal: {path: 'spec.jobTemplate.spec.template.spec.containers[0].imagePullPolicy', value: IfNotPresent}
   - it: runs on the node of qBittorrent, which holds the volume
     template: templates/manga/cronjob.yaml
     asserts:
@@ -185,6 +212,21 @@ tests:
       manga.series: [{name: Berserk}, {name: Berserk, from: 3}]
     asserts:
       - failedTemplate: {errorPattern: 'Berserk is there twice'}
+  - it: refuses a series with the name of a Japanese set
+    set:
+      manga.series: [{name: Berserk, original: ベルセルク}, {name: Berserk (Japanese)}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Berserk \(Japanese\) is there twice'}
+  - it: refuses it in the other order too
+    set:
+      manga.series: [{name: Berserk (Japanese)}, {name: Berserk, original: ベルセルク}]
+    asserts:
+      - failedTemplate: {errorPattern: 'Berserk \(Japanese\) is there twice'}
+  - it: takes that name when there is no such set
+    set:
+      manga.series: [{name: Berserk}, {name: Berserk (Japanese)}]
+    asserts:
+      - matchRegex: {path: 'data["config.json"]', pattern: '"name": "Berserk \(Japanese\)"'}
   - it: refuses a key it does not know
     set:
       manga.series: [{name: Berserk, volume: 3}]
@@ -225,6 +267,16 @@ tests:
       manga.series: [{name: 86 Eighty-Six, search: 86}]
     asserts:
       - failedTemplate: {errorPattern: 'put 86 of 86 Eighty-Six in quotes'}
+  - it: refuses an original title that YAML reads as a number
+    set:
+      manga.series: [{name: 86 Eighty-Six, original: 86}]
+    asserts:
+      - failedTemplate: {errorPattern: 'put 86 of 86 Eighty-Six in quotes'}
+  - it: refuses half of an image name
+    set:
+      manga.image.repository: registry.example.org/tools
+    asserts:
+      - failedTemplate: {errorPattern: 'manga.image needs both repository and tag'}
   - it: refuses other names that are no list
     set:
       manga.series: [{name: Frieren, names: Sousou no Frieren}]

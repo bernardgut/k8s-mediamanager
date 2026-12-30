@@ -47,8 +47,9 @@ spec:
                       {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "qbittorrent") | nindent 22 }}
           containers:
             - name: manga
-              image: "{{ .Values.global.pythonImage.repository }}:{{ .Values.global.pythonImage.tag }}"
-              imagePullPolicy: {{ .Values.global.pythonImage.pullPolicy }}
+              {{- $image := include "k8s-mediamanager.manga.image" . | fromJson }}
+              image: "{{ $image.repository }}:{{ $image.tag }}"
+              imagePullPolicy: {{ $image.pullPolicy | default "IfNotPresent" }}
               command: ["python3", "-I", "-B", "/config/fetch_manga.py", "--config", "/config/config.json"]
               securityContext:
                 {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 16 }}

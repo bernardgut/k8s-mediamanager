@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_apps import FakeBindery, FakeBookOrbit, Reply  # noqa: E402
+from fake_apps import FakeBindery, FakeBookOrbit, FakeOpenLibrary, Reply  # noqa: E402
 from test_apply_config import CHART, Clock, JobTest, SharedTls  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("pass_requests", CHART / "files" / "books" / "pass_requests.py")
@@ -106,6 +106,229 @@ class HelperTest(JobTest):
         row = next(row for row in self.bindery.library if (row["title"], row["authorName"]) == (name, author))
         row["formats"] |= {kind for kind, names in job.FORMATS.items() if set(names) & set(formats)}
         return self.bookorbit.shelve(BOOKS, more.pop("title", name), more.pop("authors", [author]), *formats, **more)
+
+
+class EditionTest(HelperTest):
+    """A book that was not written in English comes in its own language and in English."""
+
+    STRANGER = ("The Stranger", "Albert Camus")
+    BOTH = [("OL1W", "ebook", "fre"), ("gb:en", "ebook", "eng")]
+
+    def setUp(self):
+        """Let the sites know a French novel, whose English edition has a record at Google Books only."""
+        super().setUp()
+        self.site = self.serve(FakeOpenLibrary())
+        self.config.update(originals=["any"], openLibrary=self.site.url)
+        self.bindery.know("OL1W", "L’étranger", "Albert Camus", "9782070360024", "9780679720201")
+        self.bindery.know("gb:en", *self.STRANGER, "9780679720201", language="eng")
+        self.bindery.know("gb:fr", "L'Étranger", "Albert Camus", "9782070360024", language="fre")
+        for title, language, *more in (("L'Étranger", "fre"), ("L'étranger", "fre"), ("Étranger (folio)", "fre"),
+                                       ("The Stranger", "eng", "fre"), ("The outsider", "eng", "fre"),
+                                       ("The Stranger: a novel", "eng", "fre"), ("Der Fremde", "ger", "fre")):
+            self.site.print("OL1W", title, language, *more)
+
+    def test_original(self):
+        """Order the English edition too, know the request after a restart and close it with its own book."""
+        # The page proposes the language of the reader's interface, so it says little about the book.
+        for language in ("fr", "en", None):
+            with self.subTest(language=language):
+                self.setUp()
+                request = self.bookorbit.ask("L'Étranger", "Albert Camus", language=language)
+                self.look("Bindery looks for the English edition too, The Stranger (gb:en)")
+                self.assertEqual(self.BOTH, self.handed_in())
+                self.assertEqual('Looking for "L’étranger" by Albert Camus. Also for the English edition, '
+                                 '"The Stranger".', request["decisionNote"])
+                self.assertEqual([], self.look())
+                self.arrive("The Stranger", "Albert Camus", "epub")
+                self.assertEqual([], self.look())
+                book = self.arrive("L’étranger", "Albert Camus", "epub")
+                self.look(f"closed with book {book['id']}")
+
+    def test_english_edition(self):
+        """Find the English edition although Open Library calls the work by its French title, and order that too."""
+        request = self.bookorbit.ask(*self.STRANGER, language="en")
+        self.look("Bindery looks for the original too, L’étranger (OL1W)")
+        self.assertEqual(self.BOTH[::-1], self.handed_in())
+        self.assertEqual('Looking for "The Stranger" by Albert Camus. Also for the original, "L’étranger".',
+                         request["decisionNote"])
+
+    def test_work_without_a_title(self):
+        """Go on when Open Library has lost the title of a work, and when it does not know the work any more."""
+        self.bindery.know("OL1W", "", "Albert Camus", "1", "2", "3")
+        self.site.works["OL1W"] = [{"languages": [{"key": "/languages/eng"}], "title": "The Fall",
+                                    "translated_from": [{"key": "/languages/fre"}]}]
+        self.bindery.know("OL5W", "The Fall", "Albert Camus")
+        self.assertIsNone(job.translated("", self.site.works["OL1W"]))
+        self.bookorbit.ask("The Fall", "Albert Camus")
+        self.look()
+        self.assertEqual([("OL5W", "ebook", None)], self.handed_in())
+
+    def test_double_of_a_work(self):
+        """Take a poor double of the work that has the English title, before Google's record."""
+        self.bindery.know("OL9W", *self.STRANGER)
+        self.site.print("OL9W", "The Stranger", "eng", "fre")
+        for title, orders in (("L'Étranger", ["OL1W", "OL9W"]), ("The Stranger", ["OL9W", "OL1W"])):
+            with self.subTest(title=title):
+                self.bindery.library.clear()
+                self.bindery.requests.clear()
+                before = len(self.handed_in())
+                self.bookorbit.ask(title, "Albert Camus", language="en")
+                self.look()
+                self.assertEqual(orders, [row[0] for row in self.handed_in()[before:]])
+
+    def test_author_in_another_script(self):
+        """Know a work by its titles when Open Library writes the name of its author in other letters."""
+        self.bindery.know("OL4W", "Мастер и Маргарита", "Михаил Булгаков",
+                          also="The Master and Margarita Mikhail Bulgakov")
+        self.bindery.know("gb:master", "The Master and Margarita", "Mikhail Bulgakov", language="eng")
+        for title, language, *more in (("Мастер и Маргарита", "rus"), ("The Master and Margarita", "eng", "rus")):
+            self.site.print("OL4W", title, language, *more)
+        self.bindery.LANGUAGES = (*self.bindery.LANGUAGES, "rus")
+        self.bookorbit.ask("The Master and Margarita", "Mikhail Bulgakov", language="en")
+        self.look()
+        self.assertEqual([("gb:master", "ebook", "eng"), ("OL4W", "ebook", "rus")], self.handed_in())
+
+    def test_one_order_is_enough(self):
+        """Order one edition of a book from England, of one with a single title, and in languages nobody has listed."""
+        self.bindery.know(*DUNE)
+        self.bindery.know("OL2W", "Candide", "Voltaire")
+        self.bindery.know("gb:candide", "Candide", "Voltaire", language="eng")
+        for work, title, language, *more in (("OL893415W", "Dune", "eng"), ("OL893415W", "Dune", "fre", "eng"),
+                                             ("OL2W", "Candide, ou l'Optimisme", "fre"), ("OL2W", "Candide", "fre"),
+                                             ("OL2W", "Candide", "fre"), ("OL2W", "Candide", "eng", "fre"),
+                                             ("OL2W", "Candide and other stories", "eng", "fre"),
+                                             ("OL2W", "Candide and other stories", "eng", "fre")):
+            self.site.print(work, title, language, *more)
+        for title, author, language, originals, order in (
+                ("Dune", "Frank Herbert", "en", ["any"], ("OL893415W", "ebook", None)),
+                ("Candide", "Voltaire", "en", ["any"], ("OL2W", "ebook", None)),
+                ("Candide", "Voltaire", "fr", ["any"], ("OL2W", "ebook", "fr")),
+                ("L'Étranger", "Albert Camus", "fr", ["ger"], ("OL1W", "ebook", "fr")),
+                ("L'Étranger", "Albert Camus", "fr", [], ("OL1W", "ebook", "fr"))):
+            with self.subTest(title=title, language=language, originals=originals):
+                self.bindery.library.clear()
+                self.bindery.requests.clear()
+                before = len(self.handed_in())
+                self.config["originals"] = originals
+                request = self.bookorbit.ask(title, author, language=language)
+                self.look()
+                self.assertEqual([order], self.handed_in()[before:])
+                self.assertNotIn("Also", request["decisionNote"])
+
+    def test_english_edition_from_hardcover(self):
+        """Take Hardcover's book while Google allows no more searches for the day, and Google's one otherwise."""
+        self.bindery.know("hc:stranger", *self.STRANGER, "9780679720201")
+        for silent, number in ({"googlebooks": "rate_limited"}, "hc:stranger"), ({}, "gb:en"):
+            with self.subTest(silent=silent):
+                self.bindery.library.clear()
+                self.bindery.requests.clear()
+                self.bindery.silent_sites = silent
+                before = len(self.handed_in())
+                self.bookorbit.ask("L'Étranger", "Albert Camus")
+                self.look(f"Bindery looks for the English edition too, The Stranger ({number})")
+                self.assertEqual([self.BOTH[0], (number, "ebook", "eng")], self.handed_in()[before:])
+
+    def test_translation_of_an_english_book(self):
+        """Take Google's record for the title of a translation, which Open Library lacks."""
+        self.bindery.know("OL3W", "The Hobbit", "J.R.R. Tolkien")
+        self.bindery.know("gb:hobbit", "Bilbo le Hobbit", "J.R.R. Tolkien", language="fre")
+        found, missing = (self.bookorbit.ask(title, "J.R.R. Tolkien", language=language)
+                          for title, language in (("Bilbo le Hobbit", "fr"), ("Der kleine Hobbit", "de")))
+        self.look()
+        self.assertEqual(["approved", "rejected"], [found["status"], missing["status"]])
+        self.assertEqual([("gb:hobbit", "ebook", "fr")], self.handed_in())
+
+    def test_second_format(self):
+        """Name no language for a book that is there: Bindery would keep the order back when it knows another one."""
+        self.bindery.own("L’étranger", "Albert Camus", "ebook", ids=["OL1W"])
+        self.bookorbit.ask("L'Étranger", "Albert Camus", kind="audiobook", language="en")
+        self.look()
+        self.assertEqual([("OL1W", "audiobook", None), ("gb:en", "audiobook", "eng")], self.handed_in())
+
+    def test_both_formats(self):
+        """Order each edition once in both formats for the two halves of a pair."""
+        for number, kind in ((1, "ebook"), (2, "audiobook")):
+            self.bookorbit.ask("L'Étranger", "Albert Camus", kind=kind, companionRequestId=3 - number)
+        self.look()
+        self.assertEqual([(number, "both", language) for number, _, language in self.BOTH], self.handed_in())
+
+    def test_site_that_does_not_answer(self):
+        """Wait with everything for Open Library, but only with the second edition for Google Books."""
+        request = self.bookorbit.ask("L'Étranger", "Albert Camus")
+        self.site.queued["GET /works/OL1W/editions.json"] = [Reply(503, {})]
+        self.assertEqual([], self.look("request 1 waits"))
+        self.bindery.silent_sites["googlebooks"] = "rate_limited"
+        link = self.link()
+        with self.quiet() as out:
+            link.look()
+            self.assertIn("request 1: the order of The Stranger waits: no answer from googlebooks", out.getvalue())
+            self.assertEqual("approved", request["status"])
+            book = self.arrive("L’étranger", "Albert Camus", "epub")
+            self.clock.sleep(5 * MINUTE)
+            link.look()
+            self.assertIn(f"closed with book {book['id']}", out.getvalue())
+            self.assertEqual(self.BOTH[:1], self.handed_in())
+            self.bindery.silent_sites.clear()
+            for _ in range(2):
+                self.clock.sleep(55 * MINUTE)
+                link.look()
+        self.assertEqual(self.BOTH, self.handed_in())
+
+    def test_site_that_never_answers(self):
+        """Give the second edition up after a day, and say so."""
+        self.bindery.silent_sites["googlebooks"] = "rate_limited"
+        self.bookorbit.ask("L'Étranger", "Albert Camus")
+        link = self.link()
+        with self.quiet() as out:
+            for _ in range(30):
+                link.look()
+                self.clock.sleep(HOUR)
+        self.assertEqual(1, out.getvalue().count("WARNING request 1: The Stranger is not ordered: no answer from googlebooks"))
+        self.assertEqual((24, {}), (out.getvalue().count("the order of The Stranger waits"), link.others))
+
+    def test_second_edition_that_fails(self):
+        """Try the second edition again after an error of Bindery and after a time without an answer from it."""
+        self.bindery.silent_sites["googlebooks"] = "rate_limited"
+        request = self.bookorbit.ask("L'Étranger", "Albert Camus")
+        link = self.link()
+        with self.quiet() as out:
+            link.look()
+            self.bindery.silent_sites.clear()
+            self.clock.sleep(HOUR)
+            self.bindery.queued["GET /search/book"] = [Reply(500, {"error": "database is locked"})]
+            link.look()
+            self.assertIn("the order of The Stranger waits: GET /search/book", out.getvalue())
+            self.clock.sleep(HOUR)
+            with mock.patch.object(link.bindery, "find", side_effect=base.Unreachable("GET /search/book", "refused")):
+                self.assertRaises(base.Unreachable, link.look)
+            self.clock.sleep(HOUR)
+            link.look()
+        self.assertEqual(("approved", self.BOTH, {}), (request["status"], self.handed_in(), link.others))
+
+    def test_request_of_an_administrator(self):
+        """Order both editions once, although a restart forgets a request that BookOrbit has approved itself."""
+        self.bindery.now = "2001-01-02T00:00:00Z"
+        self.bookorbit.ask("L'Étranger", "Albert Camus", status="approved", targetLibraryId=BOOKS)
+        self.look()
+        self.bindery.library.clear()
+        self.assertEqual([], self.look())
+        self.assertEqual(self.BOTH, self.handed_in())
+
+    def test_edition_that_cannot_be_had(self):
+        """Go on with the wanted edition when no site has a record of the other one, or Bindery refuses it."""
+        for step in ("unknown", "held"):
+            with self.subTest(step=step):
+                self.setUp()
+                if step == "unknown":
+                    self.bindery.known_books = [book for book in self.bindery.known_books
+                                                if book["foreignBookId"] != "gb:en"]
+                else:
+                    self.bindery.held.add("gb:en")
+                request = self.bookorbit.ask("L'Étranger", "Albert Camus")
+                self.look({"unknown": "Bindery knows no record of the English edition, The Stranger",
+                           "held": "WARNING request 1: the English edition, The Stranger, is pending"}[step])
+                self.assertEqual(('approved', 'Looking for "L’étranger" by Albert Camus.'),
+                                 (request["status"], request["decisionNote"]))
 
 
 class WayTest(HelperTest):

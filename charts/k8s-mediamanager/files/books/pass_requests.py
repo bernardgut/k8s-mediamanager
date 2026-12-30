@@ -4,6 +4,7 @@
 Runs all the time in global.pythonImage with the standard library only. See README "Books: requests".
 """
 import argparse
+import collections
 import difflib
 import json
 import os
@@ -26,8 +27,10 @@ FORMATS = {"ebook": ("epub", "kepub", "mobi", "azw3", "azw", "fb2", "pdf", "djvu
            "audiobook": ("m4b", "mp3", "m4a", "opus", "ogg", "flac")}
 # WARNING: after a restart LOOKING is read back from the request, so change the text only together with NOTED.
 LOOKING = 'Looking for "{}" by {}.'
+ALSO = ' Also for {}, "{}".'
 NARRATOR = " Bindery cannot search by narrator, so somebody other than {} may read it."
-NOTED = re.compile(r'Looking for "(.+)" by (.+?)\.(?: Bindery cannot search by narrator, .+)?', re.DOTALL)
+NOTED = re.compile(r'Looking for "(.+)" by (.+?)\.(?: Also for .+)?(?: Bindery cannot search by narrator, .+)?',
+                   re.DOTALL)
 ARRIVED = '"{}" by {} has arrived.'
 CLOSEST = "Bindery finds no clear match. The closest: {}. Request one of these, or have the book added in Bindery."
 NOTHING = "Bindery finds no such book. Try another result or another spelling, or have the book added in Bindery."
@@ -74,6 +77,11 @@ NOTE = re.compile(r"""\s*(
     )\s*$""", re.IGNORECASE | re.VERBOSE)
 LETTERS = str.maketrans({"ø": "o", "æ": "ae", "œ": "oe", "ł": "l", "đ": "d", "ð": "d", "þ": "th", "&": " and "})
 SUFFIXES = ("jr", "sr", "ii", "iii", "iv", "phd", "md")
+# Languages as BookOrbit names them, and as Open Library's editions and Bindery's books do.
+LANGUAGES = {"en": "eng", "fr": "fre", "de": "ger", "it": "ita", "es": "spa", "pt": "por", "nl": "dut", "sv": "swe",
+             "da": "dan", "no": "nor", "fi": "fin", "is": "ice", "pl": "pol", "cs": "cze", "hu": "hun", "ro": "rum",
+             "el": "gre", "ru": "rus", "uk": "ukr", "tr": "tur", "he": "heb", "ja": "jpn", "zh": "chi", "ko": "kor"}
+ENGLISH = "eng"
 MINUTE, HOUR, DAY = 60, 3600, 86400
 
 
@@ -345,6 +353,60 @@ def in_library(book):
     return bool(book.get("libraryBookId") or book.get("requestableFormats"))
 
 
+def language_codes(edition, field):
+    """Return the languages that an edition of Open Library names in a field, with one code for all Norwegian."""
+    codes = [entry["key"].rpartition("/")[2] for entry in edition.get(field) or []]
+    return ["nor" if code in ("nob", "nno") else code for code in codes]
+
+
+class Translated(typing.NamedTuple):
+    """A work that was written in another language and came out in English.
+
+    Attributes:
+        language: The code of the language it was written in.
+        title: The title it mostly has there, without a subtitle.
+        english: The title it mostly has in English, or nothing when that is the same, as with "Les Misérables".
+        names: The language of each of its titles, by the key of the title.
+    """
+
+    language: str
+    title: str
+    english: str
+    names: dict
+
+
+def usual_title(titles):
+    """Return the most frequent title in its most frequent spelling."""
+    key = collections.Counter(map(title_key, titles)).most_common(1)[0][0]
+    return collections.Counter(title for title in titles if title_key(title) == key).most_common(1)[0][0]
+
+
+def translated(work, editions):
+    """Return what the editions of a work say about its original, or None if it is English or they do not say.
+
+    A translation names the language it was made from, and often the title there. The title of the work itself is mostly
+    the original one too, but a poor double of a work has only the English one.
+    """
+    made_from = collections.Counter(code for edition in editions for code in language_codes(edition, "translated_from"))
+    language = next(iter(made_from.most_common(1)), (ENGLISH,))[0]
+    own, english = ([main_title(edition["title"]).strip() for edition in editions if edition.get("title")
+                     and language_codes(edition, "languages") == [code]] for code in (language, ENGLISH))
+    work, *originals = [main_title(title or "").strip() for title in
+                        (work, *(edition["translation_of"] for edition in editions if edition.get("translation_of")))]
+    own = own or originals or ([] if title_key(work) in {"", *map(title_key, english)} else [work])
+    if language == ENGLISH or not own or not english:
+        return None
+    # Some editions are filed under the wrong language, so the share of the editions with a title decides.
+    shares = [{key: number / len(titles) for key, number in collections.Counter(map(title_key, titles)).items()}
+              for titles in (own, english)]
+    names = {**dict.fromkeys(map(title_key, (work, *originals)), language),
+             **{key: language if shares[0].get(key, 0) >= shares[1].get(key, 0) else ENGLISH
+                for key in {*shares[0], *shares[1]}}}
+    title = usual_title(own)
+    alike = shares[1].get(title_key(title), 0) > 0.2
+    return Translated(language, title, "" if alike else usual_title(english), names)
+
+
 def covered(book, kind):
     """Tell whether Bindery has a book of its search in a format, or looks for it already."""
     return bool(book.get("libraryBookId")) or kind not in (book.get("requestableFormats") or [kind])
@@ -577,19 +639,20 @@ class Bindery(Session):
             raise
 
     def find(self, request):
-        """Return the book a request means, or None, and the closest ones.
+        """Return the book a request means and the others by its author that came up, or None and the closest ones.
 
         Of the books with the right title, one in Bindery's own library comes first, because the same book under the id
         of another site would be a second one. Then come the works of Open Library, Bindery's main source.
 
         Raises:
-            Later: A site did not answer, so a missing match proves nothing.
+            Later: Open Library did not answer, or any other site did not and nothing was found.
         """
         wish = wanted_title(request)
         results, silent = self._search_titles(request, main_title(wish.whole), wish.whole)
-        same = _titled(_best_first(results, request), wish.whole)
+        fitting = _best_first(results, request)
+        same = _titled(fitting, wish.whole)
         if same and in_library(same[0]):
-            return same[0], []
+            return same[0], fitting
         for work in _works(request) if wish.by_id else []:
             book = next((book for book in results if book["foreignBookId"] == work), None)
             if book is None:
@@ -598,7 +661,7 @@ class Bindery(Session):
                 book = next((book for book in found if book["foreignBookId"] == work), None)
             # BookOrbit takes "C" and "C++" for one title, so the id can be that of the other book.
             if book and (fold(book["title"]) != fold(wish.whole) or _titled([book], wish.whole)):
-                return book, []
+                return book, fitting
         # Open Library has poor doubles of many works, which an ISBN tells from the real one.
         others = []
         for isbn in _isbns(request, 2 if wish.by_id else 1):
@@ -606,18 +669,36 @@ class Bindery(Session):
             if book and fits(book, request):
                 near = not wish.strict and near_title(book["title"], wish.whole)
                 if near or _titled([book], wish.whole, wish.volume):
-                    return book, []
+                    return book, fitting
                 # Another site can have the same book under the title of a translation.
                 others += [book] if _is_work(book) else []
         if same and _is_work(same[0]):
-            return same[0], []
+            return same[0], fitting
         more, failed = self._search_titles(request, wish.volume) if wish.volume and not same else ([], [])
-        if silent + failed:
-            raise Later(f"no answer from {', '.join(sorted({*silent, *failed}))}")
+        silent = {*silent, *failed}
         hits = _best_first([*results, *more], request)
         book = next(iter(same or _second_choice(wish, hits, bool(others))), None)
+        if book is None and "openlibrary" not in silent:
+            book, failed = self._edition(request, wish.whole)
+            silent.update(failed)
+        if silent and (book is None or "openlibrary" in silent):
+            raise Later(f"no answer from {', '.join(sorted(silent))}")
         near = [*others, *_titled(hits, wish.volume)[:1], *(book for book in results if fits(book, request))] or results
-        return book, list({book["foreignBookId"]: book for book in near}.values())[:3]
+        return book, list({other["foreignBookId"]: other for other in near}.values())[:None if book else 3]
+
+    def _edition(self, request, title):
+        """Return the book with a title in the language of a request, or None, and the sites that did not answer.
+
+        Open Library has one title for a work, mostly the original one. WARNING: Bindery leaves out a book whose ISBN
+        Open Library has too, so the term has a word of Google's that finds nothing there. Hardcover ignores this word.
+        """
+        if not request["authors"]:
+            return None, []
+        books, silent = self.search(f'"{title}" inauthor:"{turned(request["authors"][0])}"')
+        language = LANGUAGES.get(request["language"] or "en", request["language"])
+        # Google names the language of an edition. Hardcover does not, so there the title alone has to do.
+        books = [book for book in books if (book.get("language") or language) == language]
+        return next(iter(_titled(_best_first(books, request), title)), None), silent
 
     def _search_titles(self, request, *titles):
         """Search for titles with the author, one after the other until a book has the last of them."""
@@ -691,6 +772,33 @@ class Bindery(Session):
         return exact or (close if near and len(close) == 1 else [])
 
 
+class OpenLibrary:
+    """What Open Library knows about the editions of a work, which Bindery does not show."""
+
+    def __init__(self, url):
+        """Prepare a client without an account."""
+        self.api = Api(url.rstrip("/"))
+        self.api.headers = {"User-Agent": "book-requests"}
+        self.known = {}
+
+    def original(self, work):
+        """Return what a work of Bindery's search and its first 300 editions say about its original, as translated does.
+
+        Raises:
+            Later: The site does not answer.
+        """
+        number = work["foreignBookId"]
+        if number not in self.known:
+            try:
+                answer = self.api.get(f"/works/{number}/editions.json?limit=300", timeout=2 * MINUTE)
+            except Fail as error:
+                if getattr(error, "status", 500) not in (301, 302, 404):
+                    raise Later(error.message) from None
+                answer = {}
+            self.known[number] = translated(work["title"], answer.get("entries") or [])
+        return self.known[number]
+
+
 def _is_work(book):
     """Tell whether a book of the search is a work of Open Library."""
     return book["foreignBookId"].startswith("OL")
@@ -753,12 +861,16 @@ class Link:
         self.library = config["library"]
         self.bookorbit = BookOrbit(config["bookorbit"])
         self.bindery = Bindery(config["bindery"])
+        self.originals = config.get("originals") or []
+        self.open_library = OpenLibrary(config.get("openLibrary", "https://openlibrary.org"))
         self.check_seconds = config.get("checkSeconds", 5 * MINUTE)
         self.next_check = 0
         self.known = {}
         self.pause = {}
         self.failed = {}
         self.missing = {}
+        # Orders of other editions that a failure holds up; they may outlast their requests.
+        self.others = {}
 
     def look(self, beat=lambda: None):
         """Take every open request one step further.
@@ -802,6 +914,9 @@ class Link:
             except Exception as error:  # pylint: disable=broad-except
                 log(f"FAILED request {number}:\n{traceback.format_exc()}")
                 self.failed[number] = repr(error)
+        for number in [number for number, other in self.others.items() if other[0] <= time.monotonic()]:
+            beat()
+            self._also(*self.others[number][1:])
         if check:
             self.next_check = time.monotonic() + self.check_seconds
 
@@ -835,12 +950,15 @@ class Link:
         title, author = book["title"], author_of(book) or " ".join(request["authors"][:1])
         if not author:
             return self._turn_down(request, NAMELESS)
+        language, other = self._editions(request, book, closest)
         rows = self.bindery.listed(title, author)
         # The volumes of a series can have one title, so without the stated subtitle only the record itself counts.
         wish = wanted_title(request)
         same = in_library(book) or _titled([book], wish.whole, wish.volume)
         if same and any(kind in row["formats"] for row in rows):
             log(f"request {number}, {what}: Bindery has it already, as {title} by {author}")
+            if other:
+                self._also(request, other, kind)
             self.known[number] = title, author
             return True, 0
         partner = requests.get(request["companionRequestId"])
@@ -851,7 +969,7 @@ class Link:
                 book, (kind, "both") if rows else (*FORMATS, "both"), request["createdAt"]):
             log(f"request {number}, {what}: Bindery has got it before")
         else:
-            answer = self.bindery.request(book, "both" if both else kind, request["language"])
+            answer = self.bindery.request(book, "both" if both else kind, language)
             if answer == "declined":
                 return self._turn_down(request, DECLINED)
             if answer == "pending":
@@ -863,14 +981,94 @@ class Link:
         for row in rows[:1]:
             title, author = row["title"], row["authorName"]
         log(f"request {number}, {what}: Bindery looks for {title} by {author} ({book['foreignBookId']})")
+        also = self._also(request, other, "both" if both else kind) if other else ""
         if request["status"] == "pending":
-            note = LOOKING.format(title, author)
+            note = LOOKING.format(title, author) + also
             if request.get("narrator"):
                 note += NARRATOR.format(request["narrator"])
             self.bookorbit.decide(request, "approve", {"decisionNote": note[:2000],
                                                        "targetLibraryId": library})
         self.known[number] = title, author
         return False, 0
+
+    def _editions(self, request, book, closest):
+        """Tell in which language a book is, and name its other edition if it was not written in English.
+
+        Args:
+            request: The request.
+            book: The book it means.
+            closest: The others by its author that came up, among them the work with all its editions.
+
+        Returns:
+            The language to ask Bindery for, and None or the other edition, which is the original or the English one:
+            its language, its title, and the record of it if that is known already.
+        """
+        def size(near):
+            return len(near.get("isbns") or [])
+
+        one_title = False
+        # The real work has the most ISBNs, its doubles only a few; Bindery shows 100 of them at most.
+        own_work, least = ([book], size(book)) if _is_work(book) else ([], 0)
+        works = [near for near in closest if _is_work(near) and size(near) >= least and near not in own_work]
+        for work in [*own_work, *sorted(works, key=size, reverse=True)[:3]] if self.originals else []:
+            found = self.open_library.original(work)
+            own = found and found.names.get(title_key(main_title(book["title"])))
+            if not own or found.language not in LANGUAGES.values() or not {found.language, "any"} & set(self.originals):
+                continue
+            if not found.english:
+                one_title = True
+                continue
+            other, title = (found.language, found.title) if own == ENGLISH else (ENGLISH, found.english)
+            fits_other = found.names.get(title_key(main_title(work["title"]))) == other
+            # Bindery never changes the language of a book that is there.
+            return request["language"] if in_library(book) else own, (other, title, work if fits_other else None)
+        if one_title:
+            log(f"request {request['id']}: {book['title']} has one title in both languages, and Bindery keeps one book "
+                "of a title")
+        return request["language"], None
+
+    def _also(self, request, other, media, until=None):
+        """Order the other edition too, and return what the note says about it.
+
+        The person's own book does not wait for it. After a failure this is tried again for a day.
+        """
+        number, until = request["id"], until or time.monotonic() + DAY
+        self.others[number] = time.monotonic() + HOUR, request, other, media, until
+        try:
+            text = self._order_too(request, other, media)
+            del self.others[number]
+            return text
+        except (Unreachable, Refused):
+            raise
+        except Fail as error:
+            if time.monotonic() < until:
+                log(f"request {number}: the order of {other[1]} waits: {error.message}")
+            else:
+                log(f"WARNING request {number}: {other[1]} is not ordered: {error.message}")
+                del self.others[number]
+            return ""
+
+    def _order_too(self, request, other, media):
+        """Order the other edition of the book of a request, and return what the note says about it."""
+        language, title, book = other
+        what = "the English edition" if language == ENGLISH else "the original"
+        if book is None:
+            book, _ = self.bindery.find({**request, "title": title, "subtitle": None, "seriesName": None,
+                                         "seriesIndex": None, "isbn13": None, "providerKey": None,
+                                         "metadataSources": [], "language": language})
+        if book is None:
+            log(f"request {request['id']}: Bindery knows no record of {what}, {title}")
+            return ""
+        kinds = FORMATS if media == "both" else (media,)
+        if not all(covered(book, kind) for kind in kinds) and not (
+                request["status"] == "approved"
+                and self.bindery.handed_in(book, (*FORMATS, "both"), request["createdAt"])):
+            answer = self.bindery.request(book, media, None if in_library(book) else language)
+            if answer != "approved":
+                log(f"WARNING request {request['id']}: {what}, {book['title']}, is {answer} in Bindery")
+                return ""
+        log(f"request {request['id']}: Bindery looks for {what} too, {book['title']} ({book['foreignBookId']})")
+        return ALSO.format(what, book["title"])
 
     def _turn_down(self, request, note):
         """Reject a request with the reason, which its person then reads in the notification; return like _pass_on."""

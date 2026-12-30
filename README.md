@@ -432,6 +432,14 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.17.0: the manga job can fetch the Japanese volumes of a series too (`original` in `manga.series`, see
+[Manga](#manga)). With such a series it runs in qBittorrent's image, and it may use 1 GiB of memory; if you set
+`manga.resources` yourself or upgrade with `--reuse-values`, raise its limit to that. In the library *Manga* the folder
+now names the series, as in *Comics*; volumes that are there already keep theirs until you press *Apply rules to
+existing books* in the settings of the library. New and off by default, `bookRequests.originals`: a requested book that
+was not written in English comes in the original and in English ([requests](#books-requests)). A request whose title
+Open Library lacks is now also looked up at Google Books and Hardcover, if Bindery has a key for them.
+
 Upgrading to 2.16.1: in the library *Comics*, the folder now names the series and no longer the file, because some files
 name only the franchise. Comics that are there already keep theirs until you press *Apply rules to existing books* in the
 settings of the library.
@@ -729,9 +737,22 @@ kubectl create secret generic my-book-requests -n <namespace> \
   `bookorbit.config`. Without `notification_access` people read the answer only on the request itself. Nobody needs
   *Auto-approve requests* or *Download books directly*.
 - **What people see.** BookOrbit goes on saying that no search sources are set up, because it knows only its own. For a
-  book that is not in English, choose its language under *Request language*, or Bindery accepts English releases only.
-  Open Library, Bindery's main source, often lacks the title of a translation; a request for it is then turned down.
-  Bindery cannot search for a narrator that somebody asks for, and the note on the request says so.
+  book that is not in English, choose its language under *Request language*, or Bindery accepts English releases only;
+  with `originals` (below) the helper knows the language itself. Open Library, Bindery's main source, has one title for a
+  work, mostly the original one. For a translation the helper takes the record of Google Books or Hardcover, so give
+  Bindery a `google_books_api_key` or a `hardcover_token`; without one such a request waits for an answer that hardly ever
+  comes. For a record of Hardcover's, Bindery lists the author a second time. It cannot search for a narrator that
+  somebody asks for, and the note on the request says so.
+- **Original and English.** With `originals: [any]` a book that was not written in English comes twice: in its own
+  language and in English, whichever of the two somebody asks for. `[fre, ger]` does so for French and German books only.
+  The helper asks Open Library which language the translations were made from. The two are separate books in both apps,
+  and the note on the request names the second one. The person gets a notice only for the book of the request.
+  When a site gives no answer about the second one, its order follows within a day, and the first one does not wait.
+  It cannot bring both when they have one title, like *Madame Bovary*, because Bindery keeps one book of a title for an
+  author; when no site knows the original language; or when no indexer has the other edition. That one stays wanted, and
+  every search for it counts against the daily limits of the indexers. Bindery searches twice a day by itself, so set
+  `search.interval: 72h` under `bindery.config.settings`, in force after a restart of Bindery. Books added in Bindery
+  itself come as they are.
 - **Requests of an administrator** are approved by BookOrbit itself. The helper passes them on, but cannot turn them
   down, so ask with an account of your own.
 - **Requests for another library** wait for a person, and so do those that Bindery does not approve by itself: more than
@@ -772,6 +793,10 @@ manga:
     - name: Berserk
     - name: "Frieren: Beyond Journey's End"
       from: 15
+    - name: Detective Conan
+      names: [Case Closed]
+      search: Case Closed
+      original: 名探偵コナン
 ```
 
 - **Name.** It has to be the name in the titles of the releases, apart from capitals and punctuation. The site searches
@@ -783,10 +808,22 @@ manga:
   missing files of the pack are downloaded. Chapters, scans, coloured versions, repacks, other languages and titles that
   name another edition are left out. An omnibus edition counts its volumes in another way; `edition: Omnibus Edition`
   follows that one instead. A pack without numbers can hold one without saying so.
+- **In Japanese too.** With `original`, the title as the Japanese releases write it, a series gets a second set of
+  volumes, `Detective Conan (Japanese)/Detective Conan (Japanese) v01.cbz`, beside the English ones and independent of
+  them. `names` and `from` hold for both sets, `search` and `edition` for the English one. Single chapters, colour and
+  other editions, novels, art books, spin-offs and scans of more than 400 MiB a volume are left out.
+- **Japanese packs.** An archive with one volume is linked, and only its extension changes: `.zip` becomes `.cbz`. Most
+  packs are one archive for all volumes, loose pictures or EPUB files, though. Out of these the job makes one `.cbz` per
+  volume, with the pictures as they are, or takes out the archives of the volumes, at 15 MiB a second. Such a volume is on
+  the disk twice until its torrent ends; a pack for which the disk has no room, with 5 GiB to spare, is not fetched. A
+  volume with a damaged page is left out. The log says which volumes a pack lacks, and the next run takes them from
+  another release.
+- **Image.** For `original` the job needs `python3`, `unrar` and `7zz`. qBittorrent's default image has all three; if you
+  use another one without them, set `manga.image`.
 - **Part of a series is there already.** The job adds what is missing. The folder may be spelt a little differently.
-- **Size.** A new series comes completely, which can be 20 GiB and more. `from` leaves the earlier volumes out. A run
-  begins two new series at most (`manga.newPerRun`), in the order of your list, and the others wait for the next runs.
-  By default there are four runs a day.
+- **Size.** A new series comes completely, which can be 20 GiB and more, and a Japanese set comes on top. `from` leaves
+  the earlier volumes out. A run begins two new sets at most (`manga.newPerRun`), in the order of your list, and the
+  others wait for the next runs. By default there are four runs a day.
 - **Deleting.** A volume you delete comes back, unless you raise `from` or remove the series.
 - **Trying it.** With `mode: plan` the job only writes to its log what it would fetch, for the whole list. This runs it
   at once:
@@ -819,7 +856,8 @@ seconds before each request, ends its run when the site asks for a pause, and wo
   Wars* and *Star Wars – Jedi Knights*, but not *Star Wars Insider*. Annuals have titles of their own on the site, so give
   them an entry of their own, such as `Batman 2026 Annual`.
 - **What it takes.** Numbered issues that the site has posted since the year in `since`, the newest first. Packs, books,
-  reprints and old comics are left out. Files from before about spring 2025 lie on a server for browsers only.
+  reprints and old comics are left out. What the site posted from April 2023 to April 2025 lies on a server for browsers
+  only.
 - **By hand.** Download such an issue in your browser and put it where the job would: with `mode: plan` its log names folder
   and file of everything that is missing, such as `Star Wars - Ahsoka (2024)/Star Wars - Ahsoka 007 (2025)`.
 - **Time.** After `comics.minutes` a run begins no further download, and the next run goes on.
@@ -856,7 +894,7 @@ of these pods therefore also carry deny rules:
 | BookOrbit | the gateway, its settings job, the requests helper | the database, its add-ons, `bookorbit.networkPolicy.egressFQDNs` |
 | metadata add-on | BookOrbit | `bookorbit.metadataProviders.<name>.egressFQDNs` |
 | settings job | nobody | its app |
-| requests helper | nobody | Bindery, BookOrbit |
+| requests helper | nobody | Bindery, BookOrbit; with `bookRequests.originals` also `openlibrary.org` |
 | manga job | nobody | qBittorrent, the host of `manga.url` |
 | comics job | nobody | the host of `comics.url`, `comics.networkPolicy.egressFQDNs` |
 

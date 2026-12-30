@@ -39,6 +39,9 @@
 {{- if not (and (kindIs "string" $v.library) (index (.Values.bookorbit.config.libraries | default dict) (toString $v.library))) -}}
 {{- fail (printf "bookRequests.library: bookorbit.config.libraries has no %v" $v.library) -}}
 {{- end -}}
+{{- if not (kindIs "slice" ($v.originals | default list)) -}}
+{{- fail (printf "bookRequests.originals is a list such as [fre, ger] or [any], got %v" $v.originals) -}}
+{{- end -}}
 {{- if lt (int $v.intervalSeconds) 10 -}}
 {{- fail (printf "bookRequests.intervalSeconds is a number of seconds, 10 or more, got %v" $v.intervalSeconds) -}}
 {{- end -}}
@@ -57,7 +60,7 @@ true
 {{/* Configuration of the helper that passes the requests on, as JSON. Accepts: the root context */}}
 {{- define "k8s-mediamanager.books.requestsConfig" -}}
 {{- $v := .Values.bookRequests -}}
-{{- $config := dict "library" $v.library "intervalSeconds" (int $v.intervalSeconds) -}}
+{{- $config := dict "library" $v.library "intervalSeconds" (int $v.intervalSeconds) "originals" ($v.originals | default list) -}}
 {{- range $app := list "bindery" "bookorbit" -}}
 {{- $path := ternary (trimSuffix "/" $.Values.bindery.ingress.path) "" (eq $app "bindery") -}}
 {{- $_ := set $config $app (dict

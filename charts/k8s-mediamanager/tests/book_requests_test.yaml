@@ -145,7 +145,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.metadata.annotations["checksum/book-requests"]
-          value: &checksum 2b005a633659b8a4e591fd9c266f4d518b9dae89ec53c9d942a3bf3887ed46e3
+          value: &checksum 3868a4eb05df605e437dff45aafe08004959be8eb3879ade0a5ee6904bea40d6
   - it: restarts for a changed setting
     template: templates/book-requests/deployment.yaml
     set:
@@ -283,6 +283,20 @@ tests:
             egressDeny:
               - toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [bindery, bookorbit]}]}]
               - toEntities: [kube-apiserver]
+  - it: asks Open Library only for the originals
+    set:
+      bookRequests.originals: [fre, ger]
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toFQDNs: [{matchName: openlibrary.org}]
+            toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+        template: templates/network-policies/book-requests.cnp.yaml
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"originals": \[\s+"fre",\s+"ger"\s+\]'
+        template: templates/book-requests/configmap.yaml
   - it: is admitted by Bindery
     template: templates/network-policies/bindery.cnp.yaml
     asserts:
@@ -355,6 +369,12 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "bookRequests.library: bookorbit.config.libraries has no Bookz"
+  - it: refuses a language that stands alone, which would match nothing
+    set:
+      bookRequests.originals: fre
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.originals is a list such as \\[fre, ger\\] or \\[any\\], got fre"
   - it: refuses an interval with a unit, which would count as 0
     set:
       bookRequests.intervalSeconds: 5m

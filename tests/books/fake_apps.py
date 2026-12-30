@@ -355,6 +355,9 @@ class FakeBindery(FakeApp):
     LIMITED = ("GET /search/book", "GET /book/lookup", "POST /requests")
     # The metadata site behind each kind of id.
     SITES = {"OL": "openlibrary", "hc:": "hardcover", "gb:": "googlebooks"}
+    LANGUAGES = ("en", "fr", "de", "eng", "fre", "ger")
+    # Open Library finds nothing for this; Google Books understands it, and Hardcover looks at the other words.
+    EDITION = re.compile(r'"(.*)" inauthor:"(.*)"')
 
     def __init__(self, qbt_login="", prowlarr_key=""):
         """Start an empty instance; the arguments are what qBittorrent and Prowlarr accept."""
@@ -413,9 +416,19 @@ class FakeBindery(FakeApp):
         """Create an account the way an earlier run or a person did."""
         self.users[username], self.roles[username] = password, role
 
-    def know(self, number, title, author, *isbns):
-        """Let a metadata site know a book."""
-        self.known_books.append({"foreignBookId": number, "title": title, "author": author, "isbns": list(isbns)})
+    def know(self, number, title, author, *isbns, language="", also=""):
+        """Let a metadata site know a book.
+
+        Args:
+            number: The id at the site.
+            title: The title of the work.
+            author: Its author.
+            isbns: The ISBNs of all its editions.
+            language: What only Google Books says in a search.
+            also: Other words by which the site finds it, such as the title of a translation.
+        """
+        self.known_books.append({"foreignBookId": number, "title": title, "author": author, "isbns": list(isbns),
+                                 "language": language, "also": also})
 
     def own(self, title, author, *formats, ids=(), wanted=("ebook",)):
         """Put a book into the library, with the formats that are on disk and those Bindery looks for."""
@@ -971,7 +984,7 @@ class FakeBindery(FakeApp):
     def _hit(self, book):
         """Return a known book the way a search shows it to a requester."""
         row = {"id": 0, "foreignBookId": book["foreignBookId"], "title": book["title"], "releaseDate": None,
-               "language": "", "mediaType": "", "isbns": book["isbns"]}
+               "language": book["language"], "mediaType": "", "isbns": book["isbns"]}
         if book["author"]:
             row["author"] = {"id": 0, "authorName": book["author"]}
         shelved = self._shelved(book["foreignBookId"])
@@ -983,13 +996,24 @@ class FakeBindery(FakeApp):
     @route("GET /search/book")
     def _search(self, call):
         term = call.query["term"]
-        if term.startswith("key:/works/"):
+        edition = self.EDITION.fullmatch(term)
+        if edition:
+            title, author = (set(_words(part)) for part in edition.groups())
+            rows = [book for book in self._answering() if self._site(book) != "openlibrary"
+                    and title <= set(_words(book["title"])) and author <= set(_words(book["author"]))]
+            # Google comes first, and a book that both sites have is shown once.
+            rows.sort(key=lambda book: self._site(book) == "googlebooks")
+            found = list({(book["title"], book["author"]): book for book in rows}.values())
+        elif term.startswith("key:/works/"):
             found = [book for book in self._answering() if term == f"key:/works/{book['foreignBookId']}"]
         else:
             words = _words(term)
-            shares = [(len(set(words) & set(_words(f"{book['title']} {book['author']}"))) / len(words), book)
-                      for book in self._answering()]
+            shares = [(len(set(words) & set(_words(f"{book['title']} {book['author']} {book['also']}"))) / len(words),
+                       book) for book in self._answering()]
             found = [book for share, book in sorted(shares, key=lambda pair: -pair[0]) if share >= 0.4]
+            # A book of another site is left out when a work of Open Library has its ISBN, whatever its title is.
+            taken = {isbn for book in found if self._site(book) == "openlibrary" for isbn in book["isbns"]}
+            found = [book for book in found if self._site(book) == "openlibrary" or not taken & set(book["isbns"])]
         if call.query.get("withOutcome") != "1":
             return [self._hit(book) for book in found]
         return {"results": [self._hit(book) for book in found] or None, "providers": {
@@ -1038,7 +1062,7 @@ class FakeBindery(FakeApp):
             raise self.error(400, "A request takes only kind, foreignId, mediaType and language.")
         if body.get("mediaType") not in ("ebook", "audiobook", "both"):
             raise self.error(400, "mediaType must be ebook, audiobook, both or empty.")
-        if body.get("language", "fr") not in ("en", "fr", "de"):
+        if body.get("language", "fr") not in self.LANGUAGES:
             raise self.error(400, "language must be a language code such as eng or fre, or empty.")
         number = body["foreignId"]
         formats = {"ebook", "audiobook"} if body["mediaType"] == "both" else {body["mediaType"]}
@@ -1070,6 +1094,33 @@ class FakeBindery(FakeApp):
         if number in self.hangs:
             raise ConnectionAbortedError
         return Reply(201, {key: value for key, value in mine.items() if key != "owner"})
+
+
+# -- Open Library ------------------------------------------------------------------------------------
+class FakeOpenLibrary(FakeApp):
+    """The editions that Open Library has of its works."""
+
+    def __init__(self):
+        """Start without any work."""
+        super().__init__()
+        self.works = {}  # id of a work -> its editions
+
+    def print(self, work, title, language, made_from=None, of=None):
+        """Add an edition of a work, with the language and the title it was translated from."""
+        self.works.setdefault(work, []).append({
+            "title": title, "languages": [{"key": f"/languages/{language}"}],
+            **({"translated_from": [{"key": f"/languages/{made_from}"}]} if made_from else {}),
+            **({"translation_of": of} if of else {})})
+
+    def error(self, status, text, **more):
+        """Return an error in the shape of the site."""
+        return Reply(status, {"error": text, **more})
+
+    @route(r"GET /works/(OL\d+W)/editions\.json")
+    def _editions(self, call, work):
+        if work not in self.works:
+            raise self.error(404, "notfound")
+        return {"size": len(self.works[work]), "entries": self.works[work][:int(call.query["limit"])]}
 
 
 # -- BookOrbit ---------------------------------------------------------------------------------------

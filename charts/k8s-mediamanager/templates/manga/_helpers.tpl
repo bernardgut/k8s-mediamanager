@@ -12,6 +12,9 @@
 {{- if not (regexMatch "^[1-9][0-9]{0,2}$" (include "k8s-mediamanager.manga.newPerRun" .)) -}}
 {{- fail (printf "manga.newPerRun must be a number of 1 or more, got %v" $v.newPerRun) -}}
 {{- end -}}
+{{- if ne (empty ($v.image).repository) (empty ($v.image).tag) -}}
+{{- fail "manga.image needs both repository and tag" -}}
+{{- end -}}
 {{- $names := list -}}
 {{- range $i, $series := ($v.series | default list) -}}
 {{- $name := ($series).name -}}
@@ -19,15 +22,18 @@
 {{- if not (and (kindIs "string" $name) (regexMatch "^[^/\\\\.\\s]([^/\\\\]*[^/\\\\\\s])?$" $name)) -}}
 {{- fail (printf "manga.series[%d].name must be a text without slashes, in quotes if it looks like a number, got %v" $i $name) -}}
 {{- end -}}
-{{- if has $name $names }}{{ fail (printf "manga.series: %s is there twice" $name) }}{{ end -}}
-{{- $names = append $names $name -}}
-{{- $unknown := without (keys $series) "name" "names" "search" "from" "edition" -}}
+{{- /* With an original title there is a second set, which the job names like this. */ -}}
+{{- range ternary (list $name (printf "%s (Japanese)" $name)) (list $name) (not (empty $series.original)) -}}
+{{- if has . $names }}{{ fail (printf "manga.series: %s is there twice" .) }}{{ end -}}
+{{- $names = append $names . -}}
+{{- end -}}
+{{- $unknown := without (keys $series) "name" "names" "search" "from" "edition" "original" -}}
 {{- if $unknown }}{{ fail (printf "manga.series: %s has an unknown key %s" $name (join ", " $unknown)) }}{{ end -}}
 {{- if and (hasKey $series "from") (not (regexMatch "^(0|[1-9][0-9]{0,2})$" (toString $series.from))) -}}
 {{- fail (printf "manga.series: from of %s must be a number, got %v" $name $series.from) -}}
 {{- end -}}
 {{- if and $series.names (not (kindIs "slice" $series.names)) }}{{ fail (printf "manga.series: names of %s must be a list" $name) }}{{ end -}}
-{{- range concat ($series.names | default list) (compact (list $series.search $series.edition)) -}}
+{{- range concat ($series.names | default list) (compact (list $series.search $series.edition $series.original)) -}}
 {{- if not (kindIs "string" .) }}{{ fail (printf "manga.series: put %v of %s in quotes, it is read as a number" . $name) }}{{ end -}}
 {{- end -}}
 {{- end -}}
@@ -38,6 +44,17 @@ true
 {{/* How many new series a run begins; `helm upgrade --reuse-values` keeps old defaults, which lack it */}}
 {{- define "k8s-mediamanager.manga.newPerRun" -}}
 {{- ternary 2 .Values.manga.newPerRun (kindIs "invalid" .Values.manga.newPerRun) -}}
+{{- end }}
+
+{{/* Image of the job, as JSON. Only packs of Japanese volumes need the programs that qBittorrent's image has. Accepts: the root context */}}
+{{- define "k8s-mediamanager.manga.image" -}}
+{{- $image := .Values.global.pythonImage -}}
+{{- range .Values.manga.series -}}
+{{- if .original }}{{ $image = $.Values.qbittorrent.image }}{{ end -}}
+{{- end -}}
+{{- /* `helm upgrade --reuse-values` keeps old defaults, which lack this key. */ -}}
+{{- if (.Values.manga.image).repository }}{{ $image = .Values.manga.image }}{{ end -}}
+{{- toJson $image -}}
 {{- end }}
 
 {{/* Name of the CronJob, at most 52 characters */}}
