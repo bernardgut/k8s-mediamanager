@@ -145,7 +145,7 @@ tests:
     asserts:
       - equal:
           path: spec.template.metadata.annotations["checksum/book-requests"]
-          value: &checksum 3868a4eb05df605e437dff45aafe08004959be8eb3879ade0a5ee6904bea40d6
+          value: &checksum d921286103a3e0ea4406de90b6f3e5016b7afc6f087cff6bfe9fe0a6ad3f90b0
   - it: restarts for a changed setting
     template: templates/book-requests/deployment.yaml
     set:
@@ -297,6 +297,20 @@ tests:
           path: data["config.json"]
           pattern: '"originals": \[\s+"fre",\s+"ger"\s+\]'
         template: templates/book-requests/configmap.yaml
+  - it: also asks Open Library for the languages that everybody reads
+    set:
+      bookRequests.originalOnly: [fre]
+    asserts:
+      - contains:
+          path: spec.egress
+          content:
+            toFQDNs: [{matchName: openlibrary.org}]
+            toPorts: [{ports: [{port: "443", protocol: TCP}]}]
+        template: templates/network-policies/book-requests.cnp.yaml
+      - matchRegex:
+          path: data["config.json"]
+          pattern: '"originalOnly": \[\s+"fre"\s+\]'
+        template: templates/book-requests/configmap.yaml
   - it: is admitted by Bindery
     template: templates/network-policies/bindery.cnp.yaml
     asserts:
@@ -369,6 +383,12 @@ tests:
     asserts:
       - failedTemplate:
           errorPattern: "bookRequests.library: bookorbit.config.libraries has no Bookz"
+  - it: refuses any language as one that needs no English edition
+    set:
+      bookRequests.originalOnly: [any]
+    asserts:
+      - failedTemplate:
+          errorPattern: "bookRequests.originalOnly is a list of languages such as \\[fre\\], got \\[any\\]"
   - it: refuses a language that stands alone, which would match nothing
     set:
       bookRequests.originals: fre

@@ -438,6 +438,9 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.20.0: new and off by default, `bookRequests.originalOnly`: languages that everybody reads, whose books come
+in the original only ([requests](#books-requests)).
+
 Upgrading to 2.19.0: nothing to do. New and off by default: arr-sync can import an album that Lidarr has refused although
 its songs are right (`arrSync.importRefused`, see [arr-sync](#arr-sync)). Its look at stuck downloads on Tuesdays now comes
 after the searches.
@@ -763,11 +766,15 @@ kubectl create secret generic my-book-requests -n <namespace> \
   The helper asks Open Library which language the translations were made from. The two are separate books in both apps,
   and the note on the request names the second one. The person gets a notice only for the book of the request.
   When a site gives no answer about the second one, its order follows within a day, and the first one does not wait.
-  It cannot bring both when they have one title, like *Madame Bovary*, because Bindery keeps one book of a title for an
+  It cannot bring both when they have one title, like *Solaris*, because Bindery keeps one book of a title for an
   author; when no site knows the original language; or when no indexer has the other edition. That one stays wanted, and
   every search for it counts against the daily limits of the indexers. Bindery searches twice a day by itself, so set
   `search.interval: 72h` under `bindery.config.settings`, in force after a restart of Bindery. Books added in Bindery
   itself come as they are.
+- **Original only.** `originalOnly: [fre]` is for languages that everybody reads: a French book comes in French alone,
+  also when somebody picks its English edition, which BookOrbit often shows first. It wins over `originals`, so
+  `originals: [any]` with it means: the original always, and English too when it is neither English nor French. A book
+  written in English comes in the edition that somebody asks for.
 - **Requests of an administrator** are approved by BookOrbit itself. The helper passes them on, but cannot turn them
   down, so ask with an account of your own.
 - **Requests for another library** wait for a person, and so do those that Bindery does not approve by itself: more than
@@ -909,7 +916,7 @@ of these pods therefore also carry deny rules:
 | BookOrbit | the gateway, its settings job, the requests helper | the database, its add-ons, `bookorbit.networkPolicy.egressFQDNs` |
 | metadata add-on | BookOrbit | `bookorbit.metadataProviders.<name>.egressFQDNs` |
 | settings job | nobody | its app |
-| requests helper | nobody | Bindery, BookOrbit; with `bookRequests.originals` also `openlibrary.org` |
+| requests helper | nobody | Bindery, BookOrbit; with `bookRequests.originals` or `originalOnly` also `openlibrary.org` |
 | manga job | nobody | qBittorrent, the host of `manga.url` |
 | comics job | nobody | the host of `comics.url`, `comics.networkPolicy.egressFQDNs` |
 

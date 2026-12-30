@@ -42,6 +42,9 @@
 {{- if not (kindIs "slice" ($v.originals | default list)) -}}
 {{- fail (printf "bookRequests.originals is a list such as [fre, ger] or [any], got %v" $v.originals) -}}
 {{- end -}}
+{{- if or (not (kindIs "slice" ($v.originalOnly | default list))) (has "any" ($v.originalOnly | default list)) -}}
+{{- fail (printf "bookRequests.originalOnly is a list of languages such as [fre], got %v" $v.originalOnly) -}}
+{{- end -}}
 {{- if lt (int $v.intervalSeconds) 10 -}}
 {{- fail (printf "bookRequests.intervalSeconds is a number of seconds, 10 or more, got %v" $v.intervalSeconds) -}}
 {{- end -}}
@@ -60,7 +63,7 @@ true
 {{/* Configuration of the helper that passes the requests on, as JSON. Accepts: the root context */}}
 {{- define "k8s-mediamanager.books.requestsConfig" -}}
 {{- $v := .Values.bookRequests -}}
-{{- $config := dict "library" $v.library "intervalSeconds" (int $v.intervalSeconds) "originals" ($v.originals | default list) -}}
+{{- $config := dict "library" $v.library "intervalSeconds" (int $v.intervalSeconds) "originals" ($v.originals | default list) "originalOnly" ($v.originalOnly | default list) -}}
 {{- range $app := list "bindery" "bookorbit" -}}
 {{- $path := ternary (trimSuffix "/" $.Values.bindery.ingress.path) "" (eq $app "bindery") -}}
 {{- $_ := set $config $app (dict

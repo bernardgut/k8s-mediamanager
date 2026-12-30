@@ -1094,6 +1094,9 @@ bookRequests:
   # Languages whose books come in the original and in English, as ISO 639-2/B codes such as fre and ger, or [any]. Empty:
   # only the edition that somebody asks for.
   originals: []
+  # Languages that everybody reads, such as [fre]: their books come in the original only, also when somebody asks for
+  # the English edition. They win over originals.
+  originalOnly: []
   intervalSeconds: 60
   # How many requests Bindery takes per day (UTC) without an administrator, 1 to 10000.
   perDay: 100

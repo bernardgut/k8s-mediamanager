@@ -862,6 +862,7 @@ class Link:
         self.bookorbit = BookOrbit(config["bookorbit"])
         self.bindery = Bindery(config["bindery"])
         self.originals = config.get("originals") or []
+        self.original_only = config.get("originalOnly") or []
         self.open_library = OpenLibrary(config.get("openLibrary", "https://openlibrary.org"))
         self.check_seconds = config.get("checkSeconds", 5 * MINUTE)
         self.next_check = 0
@@ -947,10 +948,10 @@ class Link:
         if book is None:
             names = ", ".join(f'"{near["title"]}" by {author_of(near) or "?"}' for near in closest)
             return self._turn_down(request, CLOSEST.format(names) if names else NOTHING)
+        book, language, other = self._editions(request, book, closest)
         title, author = book["title"], author_of(book) or " ".join(request["authors"][:1])
         if not author:
             return self._turn_down(request, NAMELESS)
-        language, other = self._editions(request, book, closest)
         rows = self.bindery.listed(title, author)
         # The volumes of a series can have one title, so without the stated subtitle only the record itself counts.
         wish = wanted_title(request)
@@ -992,7 +993,7 @@ class Link:
         return False, 0
 
     def _editions(self, request, book, closest):
-        """Tell in which language a book is, and name its other edition if it was not written in English.
+        """Tell which editions of a book to order, by the language it was written in.
 
         Args:
             request: The request.
@@ -1000,8 +1001,9 @@ class Link:
             closest: The others by its author that came up, among them the work with all its editions.
 
         Returns:
-            The language to ask Bindery for, and None or the other edition, which is the original or the English one:
-            its language, its title, and the record of it if that is known already.
+            The book to order, which is the original in place of an English edition for a language of originalOnly; the
+            language to ask Bindery for; and None or the other edition, which is the original or the English one: its
+            language, its title, and the record of it if that is known already.
         """
         def size(near):
             return len(near.get("isbns") or [])
@@ -1010,22 +1012,39 @@ class Link:
         # The real work has the most ISBNs, its doubles only a few; Bindery shows 100 of them at most.
         own_work, least = ([book], size(book)) if _is_work(book) else ([], 0)
         works = [near for near in closest if _is_work(near) and size(near) >= least and near not in own_work]
-        for work in [*own_work, *sorted(works, key=size, reverse=True)[:3]] if self.originals else []:
+        active = self.originals or self.original_only
+        for work in [*own_work, *sorted(works, key=size, reverse=True)[:3]] if active else []:
             found = self.open_library.original(work)
             own = found and found.names.get(title_key(main_title(book["title"])))
-            if not own or found.language not in LANGUAGES.values() or not {found.language, "any"} & set(self.originals):
+            if not own or found.language not in LANGUAGES.values():
+                continue
+            fits = found.names.get(title_key(main_title(work["title"])))
+            if found.language in self.original_only:
+                if own == ENGLISH and found.english and not in_library(book):
+                    original = work if fits == found.language else self._record(request, found.title, found.language)
+                    if original:
+                        return original, None if in_library(original) else found.language, None
+                    log(f"request {request['id']}: Bindery knows no record of the original, {found.title}")
+                    return book, own, None
+                return book, request["language"] if in_library(book) else found.language, None
+            if not {found.language, "any"} & set(self.originals):
                 continue
             if not found.english:
                 one_title = True
                 continue
             other, title = (found.language, found.title) if own == ENGLISH else (ENGLISH, found.english)
-            fits_other = found.names.get(title_key(main_title(work["title"]))) == other
             # Bindery never changes the language of a book that is there.
-            return request["language"] if in_library(book) else own, (other, title, work if fits_other else None)
+            language = request["language"] if in_library(book) else own
+            return book, language, (other, title, work if fits == other else None)
         if one_title:
             log(f"request {request['id']}: {book['title']} has one title in both languages, and Bindery keeps one book "
                 "of a title")
-        return request["language"], None
+        return book, request["language"], None
+
+    def _record(self, request, title, language):
+        """Return the record of another edition of the book of a request, or None."""
+        return self.bindery.find({**request, "title": title, "subtitle": None, "seriesName": None, "seriesIndex": None,
+                                  "isbn13": None, "providerKey": None, "metadataSources": [], "language": language})[0]
 
     def _also(self, request, other, media, until=None):
         """Order the other edition too, and return what the note says about it.
@@ -1052,10 +1071,7 @@ class Link:
         """Order the other edition of the book of a request, and return what the note says about it."""
         language, title, book = other
         what = "the English edition" if language == ENGLISH else "the original"
-        if book is None:
-            book, _ = self.bindery.find({**request, "title": title, "subtitle": None, "seriesName": None,
-                                         "seriesIndex": None, "isbn13": None, "providerKey": None,
-                                         "metadataSources": [], "language": language})
+        book = book or self._record(request, title, language)
         if book is None:
             log(f"request {request['id']}: Bindery knows no record of {what}, {title}")
             return ""

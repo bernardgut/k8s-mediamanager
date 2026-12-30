@@ -152,6 +152,52 @@ class EditionTest(HelperTest):
         self.assertEqual('Looking for "The Stranger" by Albert Camus. Also for the original, "L’étranger".',
                          request["decisionNote"])
 
+    def test_language_that_everybody_reads(self):
+        """Order the original only, in its own language, whichever edition and language somebody asks for."""
+        self.bindery.know("OL2W", "Candide", "Voltaire")
+        for title, language, *more in (("Candide", "fre"), ("Candide", "eng", "fre")):
+            self.site.print("OL2W", title, language, *more)
+        self.bindery.know("OL6W", "Das Parfum", "Patrick Süskind")
+        self.bindery.know("gb:perfume", "Perfume", "Patrick Süskind", language="eng")
+        for title, language, *more in (("Das Parfum", "ger"), ("Perfume", "eng", "ger")):
+            self.site.print("OL6W", title, language, *more)
+        self.config["originalOnly"] = ["fre"]
+        french, german = ("OL1W", "ebook", "fre"), [("OL6W", "ebook", "ger"), ("gb:perfume", "ebook", "eng")]
+        for title, author, language, originals, orders in (
+                ("L'Étranger", "Albert Camus", "fr", ["any"], [french]), ("L'Étranger", "Albert Camus", "en", [], [french]),
+                ("The Stranger", "Albert Camus", "en", ["any"], [french]), ("The Stranger", "Albert Camus", None, [], [french]),
+                ("Candide", "Voltaire", "en", ["any"], [("OL2W", "ebook", "fre")]),
+                ("Das Parfum", "Patrick Süskind", "en", ["any"], german), ("Das Parfum", "Patrick Süskind", "de", [], [("OL6W", "ebook", "de")])):
+            with self.subTest(title=title, language=language, originals=originals):
+                self.bindery.library.clear()
+                self.bindery.requests.clear()
+                before = len(self.handed_in())
+                self.config["originals"] = originals
+                request = self.bookorbit.ask(title, author, language=language)
+                self.look()
+                self.assertEqual(orders, self.handed_in()[before:])
+                self.assertEqual("approved", request["status"])
+                self.assertEqual(len(orders) > 1, "Also" in request["decisionNote"])
+
+    def test_original_that_nobody_knows(self):
+        """Order what somebody has asked for when there is no record of the original."""
+        self.config["originalOnly"] = ["fre"]
+        self.bindery.known_books = [book for book in self.bindery.known_books if book["foreignBookId"] != "gb:fr"]
+        self.bindery.know("OL1W", "The Stranger", "Albert Camus", *map(str, range(9)))
+        self.bindery.known_books = [book for book in self.bindery.known_books if book["title"] != "L’étranger"]
+        self.bookorbit.ask(*self.STRANGER)
+        self.look("Bindery knows no record of the original, L'Étranger")
+        self.assertEqual([("OL1W", "ebook", "eng")], self.handed_in())
+
+    def test_english_edition_that_is_there(self):
+        """Give it to the person who asks for it."""
+        self.config["originalOnly"] = ["fre"]
+        self.bindery.own(*self.STRANGER, "ebook", ids=["gb:en"])
+        self.bookorbit.shelve(BOOKS, "The Stranger", ["Albert Camus"], "epub")
+        request = self.bookorbit.ask(*self.STRANGER, language="en")
+        self.look()
+        self.assertEqual(([], "available"), (self.handed_in(), request["status"]))
+
     def test_work_without_a_title(self):
         """Go on when Open Library has lost the title of a work, and when it does not know the work any more."""
         self.bindery.know("OL1W", "", "Albert Camus", "1", "2", "3")

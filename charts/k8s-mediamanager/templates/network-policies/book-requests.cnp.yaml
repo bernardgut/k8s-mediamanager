@@ -1,6 +1,6 @@
 {{- if include "k8s-mediamanager.books.requestsEnabled" . }}
 ---
-### BOOK REQUESTS: no ingress, egress to bookorbit + bindery, for bookRequests.originals also to Open Library
+### BOOK REQUESTS: no ingress, egress to bookorbit + bindery, for originals and originalOnly also to Open Library
 apiVersion: cilium.io/v2
 kind: CiliumNetworkPolicy
 metadata:
@@ -27,7 +27,7 @@ spec:
             - port: {{ (index $.Values $app).service.port | quote }}
               protocol: TCP
     {{- end }}
-    {{- if .Values.bookRequests.originals }}
+    {{- if or .Values.bookRequests.originals .Values.bookRequests.originalOnly }}
     {{- /* Its editions tell in which language a book was written, and its title there. */}}
     - toFQDNs:
         - matchName: openlibrary.org
