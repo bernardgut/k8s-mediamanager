@@ -334,12 +334,16 @@ class Contract(unittest.TestCase):
         in_volumes(f"mv '{first}' /m/keep.flac && cp '/o/Jeff Buckley/Grace [1994]/01 - Mojo Pin.flac' '{first}'"
                    f" && echo x >'{folder}/99 - notes.flac'")
         self.lidarr.run_command("RescanFolders", 60, folders=["/music/Jeff Buckley"], addNewArtists=False)
+        # Lidarr tells Plex about an earlier import at some moment around here; two scans make the outcome certain.
+        self.plex.scan(self.plex.section()["key"])
         text = self.sync("plan", expect=arr_sync.EXIT_FINDINGS)
+        self.assertRegex(text, r"FINDING /music/Jeff Buckley/Grace \(1994\): \d+ of \d+ tracks in Plex")
         self.assertRegex(text, r"FINDING Jeff Buckley - Grace: the files differ from Lidarr's tags in \[.*'Image Size'")
         self.assertRegex(text, r"FINDING Jeff Buckley - Grace: tagged with release \[.*'none'\]")
         self.assertIn("Grace (1994): Lidarr knows no track for 1 files: 99 - notes.flac", text)
         in_volumes(f"mv /m/keep.flac '{first}' && rm '{folder}/99 - notes.flac'")
         self.lidarr.run_command("RescanFolders", 60, folders=["/music/Jeff Buckley"], addNewArtists=False)
+        self.plex.scan(self.plex.section()["key"])
 
         broken = self.changed(lidarr__config__metadataprovider={"metadataSource": "http://127.0.0.1:9/"})
         text = self.sync("apply", desired=broken, expect=arr_sync.EXIT_FINDINGS)
@@ -387,7 +391,7 @@ class Contract(unittest.TestCase):
         self.assertEqual(errors, [])
 
     def test_10_plex_groups_are_compared(self):
-        """A merged Plex album is found, and the trash is emptied only in a run without findings."""
+        """A merged Plex album is found; the trash waits for a run without findings, and for the playlists."""
         key = self.plex.section()["key"]
         albums = sorted({track.album for track in self.plex.tracks(key)})
         self.assertEqual(len(albums), 2)
@@ -416,12 +420,19 @@ class Contract(unittest.TestCase):
         self.plex.api.call("PUT", ":/prefs", params={"autoEmptyTrash": "0"})
         artist = next(item for item in self.lidarr.api.get("artist") if item["foreignArtistId"] == LAS)
         file = self.lidarr.api.get("trackfile", artistId=artist["id"])[0]
+        machine = self.plex.api.call("GET", "identity")["MediaContainer"]["machineIdentifier"]
+        number = next(track.number for track in self.plex.tracks(key) if track.path == file["path"])
+        playlist = self.plex.api.call("POST", "playlists", params={
+            "type": "audio", "smart": 0, "title": "Lab",
+            "uri": f"server://{machine}/com.plexapp.plugins.library/library/metadata/{number}"})
         self.lidarr.api.call("DELETE", f"trackfile/{file['id']}")
         self.plex.scan(key)
         self.assertEqual(sum(track.deleted for track in self.plex.tracks(key)), 1)
         text = self.sync("apply", expect=arr_sync.EXIT_FINDINGS)
         self.assertRegex(text, r"FINDING files vanished: The La’s - The La’s: \d+ of \d+ files left")
-        self.assertIn("1 entries stay in the trash", text)
+        self.assertIn("1 entries stay in the trash until a run without findings", text)
+        self.assertIn("1 entries stay in the trash, because playlists show 1 of them", self.sync("apply"))
+        self.plex.api.call("DELETE", f"playlists/{playlist['MediaContainer']['Metadata'][0]['ratingKey']}")
         self.assertIn("WRITE plex: empty the trash of 'Music', 1 entries", self.sync("apply"))
         time.sleep(1)
         self.assertEqual(sum(track.deleted for track in self.plex.tracks(key)), 0)

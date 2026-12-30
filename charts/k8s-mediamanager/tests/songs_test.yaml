@@ -1,0 +1,236 @@
+# The job that fetches single songs and keeps the playlists in Plex, its network policy and its alert.
+suite: songs
+templates:
+  - templates/songs/configmap.yaml
+  - templates/songs/cronjob.yaml
+  - templates/network-policies/songs.cnp.yaml
+  - templates/prometheusrule.yaml
+release:
+  name: kmm
+  namespace: media-ns
+set:
+  global.prometheusRule.enabled: true
+  songs.enabled: true
+  songs.plexToken.secret: my-plex
+  songs.library.existingClaim: my-music
+tests:
+  - it: stays out by default
+    set:
+      songs: {enabled: false}
+    asserts:
+      - hasDocuments: {count: 0}
+        template: templates/songs/configmap.yaml
+      - hasDocuments: {count: 0}
+        template: templates/songs/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/network-policies/songs.cnp.yaml
+      - notExists: {path: 'spec.groups[0].rules[?(@.alert == "KmmSongsStale")]'}
+        template: templates/prometheusrule.yaml
+  - it: renders with the values of a release that is older than the block
+    set:
+      songs: null
+    asserts:
+      - hasDocuments: {count: 0}
+        template: templates/songs/cronjob.yaml
+      - hasDocuments: {count: 0}
+        template: templates/network-policies/songs.cnp.yaml
+  - it: gives the job its settings and no secret
+    template: templates/songs/configmap.yaml
+    set:
+      songs.mode: plan
+      songs.playlists:
+        - {name: party, title: "Party 2027", spotify: 37i9dQZF1DX0XUsuxWHRQd}
+    asserts:
+      - equal: {path: metadata.name, value: kmm-k8s-mediamanager-songs}
+      - matchRegex: {path: 'data["songs.py"]', pattern: '^#!/usr/bin/env python3'}
+      - equal:
+          path: data["config.json"]
+          value: |
+            {
+              "folder": "/songs",
+              "keepCopies": 30,
+              "minutes": 60,
+              "mode": "plan",
+              "pause": [
+                4,
+                9
+              ],
+              "perRun": 60,
+              "playlists": [
+                {
+                  "name": "party",
+                  "spotify": "37i9dQZF1DX0XUsuxWHRQd",
+                  "title": "Party 2027"
+                }
+              ],
+              "plex": {
+                "tokenFile": "/secrets/plex/token",
+                "url": "http://kmm-k8s-mediamanager-plex:32400"
+              },
+              "plexFolder": "/music-local",
+              "state": "/state",
+              "work": "/work",
+              "wrongVersion": "Wrong version"
+            }
+  - it: runs without root beside Plex, with two folders of one claim
+    template: templates/songs/cronjob.yaml
+    set:
+      songs.library.subPath: singles
+    asserts:
+      - equal: {path: spec.concurrencyPolicy, value: Forbid}
+      - equal: {path: spec.jobTemplate.spec.backoffLimit, value: 0}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 7200}
+      - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: songs}}
+      - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
+      - equal: {path: spec.jobTemplate.spec.template.spec.securityContext.runAsNonRoot, value: true}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.containers[0].securityContext
+          value: {allowPrivilegeEscalation: false, readOnlyRootFilesystem: true, capabilities: {drop: [ALL]}}
+      - matchRegex:
+          path: spec.jobTemplate.spec.template.spec.containers[0].image
+          pattern: '^docker\.io/jauderho/yt-dlp:[0-9.]+@sha256:[0-9a-f]{64}$'
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: library, mountPath: /songs, subPath: singles}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: library, mountPath: /state, subPath: songs-state}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: library, persistentVolumeClaim: {claimName: my-music}}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: work, emptyDir: {medium: Memory, sizeLimit: 256Mi}}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: plex, secret: {secretName: my-plex, defaultMode: 288, items: [{key: token, path: token}]}}
+      - equal:
+          path: spec.jobTemplate.spec.template.spec.affinity.podAffinity.requiredDuringSchedulingIgnoredDuringExecution[0].labelSelector.matchLabels.app
+          value: plex
+  - it: keeps names that look like numbers as text
+    template: templates/songs/cronjob.yaml
+    set:
+      songs.library.subPath: "2024"
+      songs.stateSubPath: "7"
+      songs.plexToken.key: "1"
+    asserts:
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: library, mountPath: /songs, subPath: "2024"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.containers[0].volumeMounts
+          content: {name: library, mountPath: /state, subPath: "7"}
+      - contains:
+          path: spec.jobTemplate.spec.template.spec.volumes
+          content: {name: plex, secret: {secretName: my-plex, defaultMode: 288, items: [{key: "1", path: "1"}]}}
+  - it: reaches YouTube and Plex, and Spotify only for a public playlist
+    template: templates/network-policies/songs.cnp.yaml
+    asserts:
+      - equal: {path: spec.endpointSelector.matchLabels, value: {app: songs}}
+      - lengthEqual: {path: spec.egress, count: 2}
+      - contains: {path: 'spec.egress[0].toFQDNs', content: {matchPattern: "*.googlevideo.com"}}
+      - notContains: {path: 'spec.egress[0].toFQDNs', content: {matchName: open.spotify.com}}
+      - equal: {path: 'spec.egress[1].toEndpoints', value: [{matchLabels: {app: plex}}]}
+      - contains:
+          path: spec.egressDeny
+          content: {toEndpoints: [{matchExpressions: [{key: app, operator: NotIn, values: [plex]}]}]}
+      - contains: {path: spec.egressDeny, content: {toEntities: [kube-apiserver]}}
+      - contains: {path: spec.ingressDeny, content: {fromEntities: [ingress]}}
+  - it: opens Spotify's page for a public playlist
+    template: templates/network-policies/songs.cnp.yaml
+    set:
+      songs.playlists: [{name: party, spotify: 37i9dQZF1DX0XUsuxWHRQd}]
+    asserts:
+      - contains: {path: 'spec.egress[0].toFQDNs', content: {matchName: open.spotify.com}}
+  - it: opens more hosts for a newer image
+    template: templates/network-policies/songs.cnp.yaml
+    set:
+      songs.networkPolicy.egressFQDNs: [{matchName: player.example.com}]
+    asserts:
+      - contains: {path: 'spec.egress[0].toFQDNs', content: {matchName: player.example.com}}
+      - contains: {path: 'spec.egress[0].toFQDNs', content: {matchName: lh3.googleusercontent.com}}
+  - it: takes a name that YAML reads as a number for text
+    template: templates/songs/configmap.yaml
+    set:
+      songs.playlists: [{name: 2026, spotify: 37i9dQZF1DX0XUsuxWHRQd}]
+    asserts:
+      - matchRegex: {path: 'data["config.json"]', pattern: '"name": "2026",\n +"spotify": "37i9dQZF1DX0XUsuxWHRQd",\n +"title": "2026"'}
+  - it: agrees with arr-sync about the folders of Plex
+    template: templates/songs/configmap.yaml
+    set:
+      arrSync.enabled: true
+      arrSync.apps: {plex: {section: {locations: [/music, /music-local]}}}
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: warns when no run succeeds, but not while the job is suspended on purpose
+    template: templates/prometheusrule.yaml
+    asserts:
+      - matchRegex:
+          path: 'spec.groups[0].rules[?(@.alert == "KmmSongsStale")].expr'
+          pattern: 'cronjob="kmm-k8s-mediamanager-songs"'
+  - it: does not warn while the job is suspended on purpose
+    template: templates/prometheusrule.yaml
+    set:
+      songs.suspend: true
+    asserts:
+      - notExists: {path: 'spec.groups[0].rules[?(@.alert == "KmmSongsStale")]'}
+---
+suite: songs, values it refuses
+templates:
+  - templates/songs/configmap.yaml
+set:
+  songs.enabled: true
+  songs.plexToken.secret: my-plex
+  songs.library.existingClaim: my-music
+tests:
+  - it: refuses to run without a token
+    set: {songs.plexToken.secret: ""}
+    asserts:
+      - failedTemplate: {errorPattern: songs.plexToken needs secret and key}
+  - it: refuses to run without a volume
+    set: {songs.library.existingClaim: ""}
+    asserts:
+      - failedTemplate: {errorPattern: songs.library.existingClaim is required}
+  - it: refuses a link instead of the id of a playlist
+    set:
+      songs.playlists: [{name: party, spotify: "https://open.spotify.com/playlist/37i9dQZF1DX0XUsuxWHRQd"}]
+    asserts:
+      - failedTemplate: {errorPattern: spotify of party must be the 22 characters}
+  - it: refuses two playlists with one name
+    set:
+      songs.playlists: [{name: party, spotify: 37i9dQZF1DX0XUsuxWHRQd}, {name: party, spotify: 37i9dQZF1DX4UtSsGT1Sbe}]
+    asserts:
+      - failedTemplate: {errorPattern: party is there twice}
+  - it: refuses another mode
+    set: {songs.mode: dry-run}
+    asserts:
+      - failedTemplate: {errorPattern: songs.mode must be apply or plan}
+  - it: refuses a limit that is no number
+    set: {songs.perRun: all}
+    asserts:
+      - failedTemplate: {errorPattern: "songs.perRun must be a number of 1 to 999, got all"}
+  - it: refuses a folder that arr-sync would take out of Plex
+    set:
+      arrSync.enabled: true
+      arrSync.apps: {plex: {section: {locations: [/music]}}}
+    asserts:
+      - failedTemplate: {errorPattern: "songs.library.plexPath /music-local must also stand in arrSync.apps.plex.section.locations"}
+  - it: refuses folders of arr-sync that are no list
+    set:
+      arrSync.enabled: true
+      arrSync.apps: {plex: {section: {locations: /music-local}}}
+    asserts:
+      - failedTemplate: {errorPattern: "songs.library.plexPath /music-local must also stand in"}
+  - it: renders with empty blocks
+    template: templates/songs/configmap.yaml
+    set:
+      arrSync.enabled: true
+      arrSync.apps: {plex: {section: null}}
+      songs.networkPolicy: null
+    asserts:
+      - hasDocuments: {count: 1}
+  - it: refuses the same list twice, also as number and text
+    set:
+      songs.playlists: [{name: 2026, spotify: 37i9dQZF1DX0XUsuxWHRQd}, {name: "2026", spotify: 37i9dQZF1DX0XUsuxWHRQd}]
+    asserts:
+      - failedTemplate: {errorPattern: "songs.playlists: 2026 is there twice"}

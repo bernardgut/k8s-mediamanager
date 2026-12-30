@@ -230,8 +230,9 @@ media-{{ $volume }}
 {{- toJson $out -}}
 {{- end }}
 
-{{/* qBittorrent categories as a JSON list of {name, volume, shareLimits}: an importer's categories save on its   */}}
-{{/* dataVolume and end at its own share limits, if it has any; plus qbittorrent.extraCategories                */}}
+{{/* qBittorrent categories as a JSON list of {name, volume, shareLimits, stop}: an importer's categories save on  */}}
+{{/* its dataVolume and end at its own share limits, if it has any, or stop when loaded (seeding: false);          */}}
+{{/* plus qbittorrent.extraCategories                                                                              */}}
 {{- define "k8s-mediamanager.qbittorrent.categories" -}}
 {{- $v := .Values -}}
 {{- $out := list -}}
@@ -241,8 +242,13 @@ media-{{ $volume }}
 {{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $app.dataVolume "where" (printf "%s.dataVolume" $importer.app)) -}}
 {{- $limits := dict -}}
 {{- if $app.shareLimits }}{{ $limits = include "k8s-mediamanager.shareLimits" (dict "app" $importer.app "limits" $app.shareLimits) | fromJson }}{{ end -}}
+{{- /* Compared as text: --reuse-values lacks the key, and only an explicit false switches seeding off. */ -}}
+{{- $stop := eq (toString $app.seeding) "false" -}}
+{{- if and $stop (lt (int ((($v.qbittorrent).config).shareLimits).inactiveSeedingMinutes) 0) -}}
+{{- fail (printf "%s.seeding: false needs qbittorrent.config.shareLimits.inactiveSeedingMinutes of 0 or more, or a stopped download is never removed" $importer.app) -}}
+{{- end -}}
 {{- range $importer.categories -}}
-{{- $out = append $out (dict "name" . "volume" $volume "shareLimits" $limits) -}}
+{{- $out = append $out (dict "name" . "volume" $volume "shareLimits" $limits "stop" $stop) -}}
 {{- end -}}
 {{- end -}}
 {{- end -}}
@@ -255,7 +261,10 @@ media-{{ $volume }}
 {{- fail (printf "qbittorrent.extraCategories[%d]: category %s is already defined" $i $category.name) -}}
 {{- end -}}
 {{- end -}}
-{{- $out = append $out (dict "name" $category.name "volume" (include "k8s-mediamanager.volumeRef" (dict "volume" $category.volume "where" (printf "qbittorrent.extraCategories[%d].volume" $i)))) -}}
+{{- $app := dict -}}
+{{- if $category.app }}{{ $app = index $v $category.app | default dict }}{{ end -}}
+{{- $volume := include "k8s-mediamanager.volumeRef" (dict "volume" $category.volume "where" (printf "qbittorrent.extraCategories[%d].volume" $i)) -}}
+{{- $out = append $out (dict "name" $category.name "volume" $volume "stop" (eq (toString $app.seeding) "false")) -}}
 {{- end -}}
 {{- toJson $out -}}
 {{- end }}

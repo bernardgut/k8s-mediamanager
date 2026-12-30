@@ -5,6 +5,7 @@ The contract test against the real apps is tests/arr_sync/contract/test_contract
 """
 import contextlib
 import copy
+import dataclasses
 import datetime
 import http.server
 import importlib.util
@@ -541,9 +542,13 @@ class AlbumsTest(Base):
         self.assertEqual(self.compare({a: ("A", 2)}), [f"{a}: not in Plex"])
         self.assertEqual(self.compare({}, self.tracks(a, "1")), [f"{a}: in Plex but not in Lidarr"])
 
-    def check(self, tracks, artists, write=True, accept=(), scanned=NOW, scan=None, before=None):
+    def check(self, tracks, artists, write=True, accept=(), scanned=NOW, scan=None, before=None, played=()):
         """Run check_plex against prepared tracks and return (plex, report, text)."""
         plex = mock.Mock()
+        if isinstance(played, Exception):
+            plex.in_playlists.side_effect = played
+        else:
+            plex.in_playlists.return_value = None if played is None else set(played)
         plex.section.return_value = {"key": "6", "title": "Music", "scannedAt": scanned.timestamp()}
         plex.tracks.side_effect = [tracks, scan if scan is not None else tracks]
         report = arr_sync.Report(accept)
@@ -566,6 +571,58 @@ class AlbumsTest(Base):
         self.check(good + trash, library, before="files vanished: A - One")[0].empty_trash.assert_not_called()
         accepted = [{"folder": folder, "reason": "known"}]
         self.check(good[:1] + trash, library, accept=accepted)[0].empty_trash.assert_called_once()
+
+    def test_trash_waits_for_the_playlists(self):
+        """An entry of a playlist goes with the trash, so somebody gets a week to put the new file in its place."""
+        library, good = [artist(albums=[album(files=2)])], self.tracks("/music/A/One (2001)", "1")
+
+        def trash(days):
+            return [dataclasses.replace(track, number="77", deleted_at=NOW - days * DAY)
+                    for track in self.tracks("/music/A/Old", "9", deleted=True)]
+        plex, report, text = self.check(good + trash(1), library, played={"77"})
+        plex.empty_trash.assert_not_called()
+        self.assertIn("2 entries stay in the trash, because playlists show 1 of them", text)
+        self.assertEqual(report.findings, [])
+        self.check(good + trash(8), library, played={"77"})[0].empty_trash.assert_called_once()
+        self.check(good + trash(1), library, played={"78"})[0].empty_trash.assert_called_once()
+        self.check(good + trash(1), library, played=None)[0].empty_trash.assert_not_called()
+        second = [dataclasses.replace(good[0], number="77")]
+        self.check(second + good[1:] + trash(1), library, played={"77"})[0].empty_trash.assert_called_once()
+
+    def test_playlists_that_cannot_be_read_cost_the_run_nothing(self):
+        """An odd answer keeps the trash, and everything after this check goes on."""
+        library = [artist(albums=[album(files=2)])]
+        tracks = self.tracks("/music/A/One (2001)", "1") + self.tracks("/music/A/Old", "9", deleted=True)
+        for error in (KeyError("ratingKey"), TypeError("None"), arr_sync.HttpError(404, "plex: 404")):
+            plex, _, text = self.check(tracks, library, played=error)
+            self.assertIn("because the playlists cannot be read", text)
+            plex.empty_trash.assert_not_called()
+
+    def test_playlists_are_read_whole_or_not_at_all(self):
+        """Half an answer would look as if no playlist showed a deleted file."""
+        pages = {"playlists": [{"ratingKey": "1"}, {"ratingKey": "2", "smart": True}],
+                 "playlists/1/items": [{"ratingKey": "7"}, {"ratingKey": "8"}]}
+
+        def ask(answers):
+            plex = object.__new__(arr_sync.Plex)
+            plex.api, plex.page = mock.Mock(), 1
+            plex.api.call.side_effect = lambda method, path, params, headers: {"MediaContainer": answers(
+                path, int(headers["X-Plex-Container-Start"]))}
+            return plex.in_playlists()
+        whole = ask(lambda path, start: {"totalSize": 2, "Metadata": pages[path][start:start + 1]})
+        self.assertEqual(whole, {"7", "8"})
+        self.assertIsNone(ask(lambda path, start: {"size": 0}))
+        self.assertIsNone(ask(lambda path, start: {"totalSize": 2, "Metadata": pages[path][start:start + 1]}
+                              if path == "playlists" or not start else {"totalSize": 2}))
+
+    def test_fresh_songs_outside_the_library_do_not_hold_the_trash(self):
+        """The songs job adds files to its own folder nearly every day."""
+        library = [artist(albums=[album(files=2)])]
+        tracks = self.tracks("/music/A/One (2001)", "1") + self.tracks("/music/A/Old", "9", deleted=True) \
+            + self.tracks("/music-local/B/New", "2", added=NOW - datetime.timedelta(minutes=5))
+        plex, _, text = self.check(tracks, library)
+        plex.empty_trash.assert_called_once_with("6")
+        self.assertIn("1 album folders compared, 0 left out", text)
 
     def test_album_in_two_folders_is_a_finding(self):
         """Plex shows such an album twice, or merges it with a neighbour."""

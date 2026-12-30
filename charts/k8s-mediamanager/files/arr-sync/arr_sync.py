@@ -37,6 +37,9 @@ SCAN_MAX_AGE = datetime.timedelta(hours=36)
 IMPORT_WINDOW = datetime.timedelta(hours=48)
 # Plex needs a moment after an import; younger files are left to the next run.
 SETTLE_TIME = datetime.timedelta(hours=2)
+# So long the trash waits while a playlist shows a deleted file, because the entry goes with it. The songs job, if it is
+# on, puts the new file in its place.
+PLAYLIST_TIME = datetime.timedelta(days=7)
 STUCK_AFTER = datetime.timedelta(hours=72)
 WEEKLY_CHECK_DAY = 1
 NEW_RELEASE = datetime.timedelta(days=30)
@@ -918,6 +921,8 @@ class PlexTrack:
     artist: str
     deleted: bool
     added: datetime.datetime | None = None
+    number: str = ""
+    deleted_at: datetime.datetime | None = None
 
 
 class Plex:
@@ -1033,8 +1038,32 @@ class Plex:
                     tracks.append(PlexTrack(part.get("file") or "", item.get("parentRatingKey") or "",
                                             item.get("parentTitle") or "", item.get("grandparentTitle") or "",
                                             bool(item.get("deletedAt") or media.get("deletedAt")),
-                                            from_epoch(item.get("addedAt"))))
+                                            from_epoch(item.get("addedAt")), str(item.get("ratingKey") or ""),
+                                            from_epoch(item.get("deletedAt") or media.get("deletedAt"))))
         return tracks
+
+    def _whole(self, path, **params):
+        """Return a list only if Plex sends as many rows as it says that it has."""
+        rows, total = [], None
+        while total is None or len(rows) < total:
+            answer = self.api.call("GET", path, params=params, headers={
+                "X-Plex-Container-Start": str(len(rows)), "X-Plex-Container-Size": str(self.page)})["MediaContainer"]
+            total, more = answer.get("totalSize"), answer.get("Metadata") or []
+            if total is None or len(rows) < total and not more:
+                return None
+            rows += more
+        return rows
+
+    def in_playlists(self):
+        """Return the numbers of the tracks in the playlists that people fill, or None when Plex does not say."""
+        numbers = set()
+        playlists = self._whole("playlists", playlistType="audio")
+        for playlist in playlists or []:
+            items = [] if playlist.get("smart") else self._whole(f"playlists/{playlist['ratingKey']}/items")
+            if items is None:
+                return None
+            numbers |= {str(item["ratingKey"]) for item in items}
+        return None if playlists is None else numbers
 
     def scan(self, key):
         """Scan all folders of a section and wait for the end.
@@ -1496,9 +1525,9 @@ def check_plex(plex, artists, root, now, report, write):
     scanned = from_epoch(section.get("scannedAt") or 1)
     if now - scanned > SCAN_MAX_AGE:
         report.finding(f"plex: last scan of {section['title']!r} was {scanned:%Y-%m-%d %H:%M}Z")
-    # Imported while this run was reading Lidarr.
-    young |= {posixpath.dirname(track.path) for track in tracks
-              if track.added and track.added > now - SETTLE_TIME} - set(expected)
+    # Imported while this run was reading Lidarr. Folders that Lidarr does not manage are not compared at all.
+    young |= {posixpath.dirname(track.path) for track in tracks if track.path.startswith(root.rstrip("/") + "/")
+              and track.added and track.added > now - SETTLE_TIME} - set(expected)
     for finding in compare_albums(expected, tracks, root):
         if finding.folder not in young:
             report.finding(finding.text, finding.artist, finding.folder)
@@ -1507,8 +1536,20 @@ def check_plex(plex, artists, root, now, report, write):
     trash = sum(track.deleted for track in tracks)
     if trash and write and not young:
         # Any finding keeps the entries: they hold the play counts of files that may come back.
+        try:
+            shown = set() if report.findings else plex.in_playlists()
+        except (Fail, LookupError, TypeError, ValueError):
+            # Nothing else of the run depends on the playlists.
+            shown = None
+        # A song with a second file that is still there keeps its entry.
+        fresh = {track.number for track in tracks if track.deleted_at and track.deleted_at > now - PLAYLIST_TIME} - {
+            track.number for track in tracks if not track.deleted}
         if report.findings:
             report.note(f"plex: {trash} entries stay in the trash until a run without findings")
+        elif shown is None:
+            report.note(f"plex: {trash} entries stay in the trash, because the playlists cannot be read")
+        elif shown & fresh:
+            report.note(f"plex: {trash} entries stay in the trash, because playlists show {len(shown & fresh)} of them")
         else:
             log(f"WRITE plex: empty the trash of {section['title']!r}, {trash} entries")
             plex.empty_trash(section["key"])

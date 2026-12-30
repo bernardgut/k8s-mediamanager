@@ -1,0 +1,104 @@
+{{- if include "k8s-mediamanager.songs.enabled" . }}
+{{- $v := .Values.songs }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "k8s-mediamanager.songs.name" . }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "songs") | nindent 4 }}
+spec:
+  schedule: {{ $v.schedule | quote }}
+  timeZone: {{ .Values.global.timezone | quote }}
+  suspend: {{ $v.suspend }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      {{- /* A source that refuses gets a rest until the next run. */}}
+      backoffLimit: 0
+      {{- /* On top of the time for loading: two scans of Plex of at most 15 minutes, and the playlists. */}}
+      activeDeadlineSeconds: {{ add 3600 (mul 60 (int $v.minutes)) }}
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          {{- /* Without the release labels: tools that wait for the release's pods would wait for a failed run too. */}}
+          labels:
+            app: songs
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          {{- if .Values.serviceAccount.create }}
+          serviceAccountName: {{ include "k8s-mediamanager.serviceAccountName" . }}
+          {{- end }}
+          securityContext:
+            {{- include "k8s-mediamanager.podSecurityContext" . | nindent 12 }}
+          # The volume may be ReadWriteOnce, which only pods on one node can share; Plex always mounts it.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - topologyKey: kubernetes.io/hostname
+                  labelSelector:
+                    matchLabels:
+                      {{- include "k8s-mediamanager.serviceSelectorLabels" (dict "context" . "component" "plex") | nindent 22 }}
+          containers:
+            - name: songs
+              image: "{{ $v.image.repository }}:{{ $v.image.tag }}"
+              imagePullPolicy: {{ $v.image.pullPolicy }}
+              command: ["python3", "-I", "-B", "/config/songs.py"]
+              securityContext:
+                {{- include "k8s-mediamanager.containerSecurityContext" . | nindent 16 }}
+              env:
+                {{- /* yt-dlp and deno want a home; nothing in it outlives the pod. */}}
+                - name: HOME
+                  value: /tmp
+              resources:
+                {{- toYaml $v.resources | nindent 16 }}
+              volumeMounts:
+                - name: config
+                  mountPath: /config
+                  readOnly: true
+                - name: plex
+                  mountPath: /secrets/plex
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                - name: work
+                  mountPath: /work
+                - name: library
+                  mountPath: /songs
+                  subPath: {{ $v.library.subPath | quote }}
+                - name: library
+                  mountPath: /state
+                  subPath: {{ $v.stateSubPath | quote }}
+          volumes:
+            - name: config
+              configMap:
+                name: {{ include "k8s-mediamanager.songs.name" . }}
+                defaultMode: 292
+            {{- /* 288 = 0440: readable through fsGroup only. */}}
+            - name: plex
+              secret:
+                secretName: {{ $v.plexToken.secret }}
+                defaultMode: 288
+                items:
+                  - key: {{ $v.plexToken.key | quote }}
+                    path: {{ $v.plexToken.key | quote }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 256Mi
+            # A song passes through several files before it is finished; in memory they cost the disk nothing.
+            - name: work
+              emptyDir:
+                medium: Memory
+                sizeLimit: 256Mi
+            - name: library
+              persistentVolumeClaim:
+                claimName: {{ $v.library.existingClaim }}
+          {{- with $v.nodeSelector }}
+          nodeSelector:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+{{- end }}

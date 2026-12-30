@@ -282,6 +282,12 @@ category saves on its app's volume and an extra category on its `volume` (see
 Library volumes). The two book categories and `manga-job` have limits of their own, which
 delete the torrent together with its files (see [Seeding and space](#seeding-and-space)).
 
+With `lidarr.seeding: false` a music download stops as soon as it is complete, so it uploads nothing afterwards. While it
+loads, qBittorrent still gives to others what it has. Lidarr removes the stopped torrent when
+`shareLimits.inactiveSeedingMinutes` have passed, so that limit must be 0 or more. A seed ratio that an indexer has in
+Lidarr wins over this switch, a seed time does not, and a torrent with *Force Start* never stops. Do not use it with
+trackers that ask you to seed.
+
 ## \*arr apps: shutdown and startup
 
 `<app>.terminationGracePeriodSeconds` (sonarr, radarr, lidarr, prowlarr; default
@@ -431,6 +437,11 @@ claim's labels.
 Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network policy of Prowlarr admitted every source,
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
+
+Upgrading to 2.18.0: arr-sync empties Plex's trash up to a week later while a playlist shows a deleted file, because the
+entry of the playlist would go with it. New and off by default: a job that fetches
+[single songs](#songs-single-songs-and-playlists) and keeps playlists in Plex (`songs.enabled`), and `lidarr.seeding: false`,
+which [stops music downloads](#qbittorrent-managed-configuration) when they are complete.
 
 Upgrading to 2.17.0: the manga job can fetch the Japanese volumes of a series too (`original` in `manga.series`, see
 [Manga](#manga)). With such a series it runs in qBittorrent's image, and it may use 1 GiB of memory; if you set
@@ -1195,7 +1206,8 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 
 A run fails when it finds something, so the usual alert for failed Jobs reports it; the log names each finding. When only
 Prowlarr or Plex fails, Lidarr's part still runs: settings, wish list and checks. Plex's trash is emptied only in a run
-without findings, because its entries hold the play counts of files that may come back.
+without findings, because its entries hold the play counts of files that may come back, and not while a playlist shows a
+file that was deleted less than a week ago, because the entry of the playlist would go with it.
 `KmmArrSyncStale` (with `global.prometheusRule.enabled`) fires when no run succeeded for two days; it needs
 kube-state-metrics and a daily schedule.
 
@@ -1249,6 +1261,85 @@ simply started again; for many artists set `.spec.activeDeadlineSeconds` of the 
 - **Names without a format** ("Artist - Album (2024)") are never taken automatically: pick them under Interactive Search. The
   same goes for an album whose own title contains a word that a release profile blocks.
 - **An album in Lidarr's trash** comes back the same way from `/recycle`.
+
+### Songs: single songs and playlists
+
+Lidarr knows albums only. For people who listen by playlist, `songs.enabled: true` starts a daily job that keeps
+playlists in Plex and gets the songs they lack:
+
+1. It takes over the lists: files in its inbox, and public Spotify playlists (`songs.playlists`).
+2. For each song it looks for the best file in Plex's music library. Title, artist, version (live, remix, edit) and
+   length must agree.
+3. It loads the official recording of a missing song from YouTube Music, without an account, as it comes: Opus or AAC of
+   about 130 to 150 kbit/s, never converted. It checks the file, writes tags and cover, and files it as
+   `<Album artist>/<Album> (<Year>)/<number> - <Title>`.
+4. It fills one playlist per list, in the order of the list, and writes into its description what is missing, unless you
+   have written a text of your own there.
+
+```yaml
+songs:
+  enabled: true
+  plexToken: {secret: my-plex, key: token}
+  library:
+    existingClaim: my-singles   # Plex mounts the same folder, see plex.extraVolumeMounts
+    subPath: local
+    plexPath: /music-local
+  playlists:
+    - {name: party, title: Party, spotify: 37i9dQZF1DX0XUsuxWHRQd}
+```
+
+- **The phone is the master.** What you add, move or remove in the player stays so. The job adds what arrives, behind the
+  song that stands before it in the list. A song counts as removed when it is missing in two runs, because one wrong
+  answer of Plex must not cost a list. If its file is replaced on the same day and Plex's trash emptied, it can come back
+  once. A playlist that you delete stays deleted until its list is sent again. If Plex shows none of several playlists,
+  the run fails, because that is mostly a restored server or another account.
+- **Better files.** When Lidarr brings the album, the entry moves to the better file at the same place, and the job
+  deletes its own copy once no playlist shows it. Playlists that you made yourself are looked after too: if a file in
+  them is replaced, the entry gets the new one. This holds for the account of `songs.plexToken`; the job cannot see the
+  playlists of other accounts, and an entry there goes with the file. arr-sync, which empties Plex's trash, should use
+  a token of the same account: it waits up to a week while a playlist shows a deleted file.
+- **A wrong version.** Put a song of a list on a playlist named *Wrong version* (`songs.wrongVersionPlaylist`). The next
+  run takes it off that playlist, throws the file away, or leaves it alone if it belongs to Lidarr, and looks for another
+  recording.
+- **Sure before good.** Something can speak against a file: a guest or a year that only one side names, or another album
+  and a length that differs by more than a second, which is often a live recording. Such a file fills the gap, but the
+  job goes on looking for a sure recording and prefers it even if it sounds less good.
+- **The folder** must belong to Plex's music library and must not be one that Lidarr manages. Songs of your own may lie
+  in it: the job uses them and never changes or deletes them. If arr-sync manages that library, name the folder in
+  `arrSync.apps.plex.section.locations` too; the chart refuses to render without it. Then run arr-sync once with `apply`
+  before the first songs run, because only it adds the folder to Plex.
+- **A whole list**, for example an export with album and ISRC, goes into the inbox. Send the same name again to add songs;
+  songs that are gone from the list stay, and so do the title and the order in Plex.
+
+  ```sh
+  python3 -c 'import base64, json, sys, zlib; print(base64.b64encode(zlib.compress(sys.stdin.buffer.read())).decode())' \
+    < party.json    # {"name": "party", "title": "Party", "songs": [{"title": "...", "artist": "A, B", "seconds": 201.5,
+                    #   "album": ..., "album_artist": ..., "date": ..., "disc": ..., "track": ..., "isrc": ...,
+                    #   "explicit": true}]}, of which title, artist and seconds are needed;
+                    #   with "from": "2027-01-31" beside "name" it waits in the inbox until that day
+  ```
+
+  Give that text, which holds about 1,500 songs, to a run by hand, or put the JSON as `inbox/party.json` into the folder
+  `songs.stateSubPath`. While another run is at work the list waits in the inbox. A file that is no list goes to
+  `inbox/refused/`, and the run fails once.
+
+  ```sh
+  kubectl create job --from=cronjob/<release>-k8s-mediamanager-songs songs-by-hand --dry-run=client -o json |
+    jq --arg list "$text" '.spec.template.spec.containers[0].args = ["--list", $list]' | kubectl create -f -
+  ```
+- **Public Spotify playlists** show their first 100 songs only, without album. New songs stand at the end there, so follow
+  a short playlist for them; its songs go to the end of the list with the same name.
+- **Pace.** A run loads up to `songs.perRun` songs within `songs.minutes`, with pauses. A song without a hit, or one that
+  cannot be loaded, is tried again after 1, 3, 7, 14 and then every 30 days. After four refusals in a row the run stops
+  loading and fails.
+- **Trouble.** YouTube changes several times a year. When songs fail with `load:`, set a newer `songs.image`; if that one
+  needs other hosts, name them in `songs.networkPolicy.egressFQDNs`. With `global.prometheusRule.enabled` the alert
+  `KmmSongsStale` tells when no run has succeeded for two days. `mode: plan` only writes to the log what would happen.
+- **Copies.** Plex has no export of playlists, so the first run of a day saves all of them and the job's own book to
+  `copies/` below `songs.stateSubPath`, for 30 days. If the book `songs.json` is lost or damaged, the job stops: put the
+  latest `copies/songs-<day>.json` in its place, or it would bring back what you have removed.
+
+The log names no songs. If the job is switched off, songs and playlists stay as they are.
 
 ### Upgrading Lidarr, Prowlarr or Plex
 
@@ -1564,6 +1655,7 @@ all with severity warning:
 | `KmmBooksSettingsStale` | the daily run of a [settings job](#books-settings-as-code) has not succeeded for two days | kube-state-metrics |
 | `KmmMangaStale` | the [manga](#manga) job has not succeeded for two days | kube-state-metrics, a run every day |
 | `KmmComicsStale` | the [comics](#us-comics) job has not succeeded for two days | kube-state-metrics, a run every day |
+| `KmmSongsStale` | the [songs](#songs-single-songs-and-playlists) job has not succeeded for two days | kube-state-metrics, a run every day |
 
 Bindery needs no exporter: it serves its metrics itself, on the port of the UI at
 `<bindery.ingress.path>/metrics`, without a login. The route therefore does not forward that

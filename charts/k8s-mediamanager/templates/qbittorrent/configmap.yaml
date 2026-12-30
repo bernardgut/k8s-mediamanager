@@ -19,6 +19,9 @@ each category saves and downloads on its own volume, so the completion move and 
 {{- with .shareLimits }}
 {{- $options = merge $options (dict "ratio_limit" .ratio "seeding_time_limit" (int .seedingMinutes) "inactive_seeding_time_limit" (int .inactiveSeedingMinutes) "share_limit_action" "RemoveWithContent") }}
 {{- end }}
+{{- if .stop }}
+{{- $options = merge $options (dict "ratio_limit" 0 "seeding_time_limit" -1 "inactive_seeding_time_limit" -1 "share_limit_action" "Stop") }}
+{{- end }}
 {{- $_ := set $categoriesJson .name $options }}
 {{- end }}
 {{- $shareLimits := .Values.qbittorrent.config.shareLimits }}

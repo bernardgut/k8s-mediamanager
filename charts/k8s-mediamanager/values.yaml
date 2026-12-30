@@ -549,6 +549,9 @@ lidarr:
   dataMountPath: ""
   # The volume at dataMountPath and of this app's qBittorrent categories: media or a dataVolumes key.
   dataVolume: media
+  # false: qBittorrent stops a music download as soon as it is complete, instead of uploading it to others. Lidarr
+  # removes it when qbittorrent.config.shareLimits.inactiveSeedingMinutes have passed. See README before you use it.
+  seeding: true
   # More whole volumes, e.g. [{volume: anime, mountPath: /data-anime}]; each needs an extraCategories entry of the app.
   extraDataMounts: []
 
@@ -1611,3 +1614,58 @@ cleanuparr:
 
     # Matched by name; providers not listed are deleted. Item fields: README.
     notifications: []
+
+# ──────────────────────────────────────────────
+# Songs (job that fetches single songs for playlists and keeps the playlists in Plex; disabled by default)
+# See README "Songs" before you switch it on.
+# ──────────────────────────────────────────────
+songs:
+  enabled: false
+  # plan only writes to the log what apply would do.
+  mode: apply
+  schedule: "20 9 * * *"
+  suspend: false
+
+  # yt-dlp with ffmpeg, deno and mutagen. YouTube changes often: a job that fails with "load:" mostly needs a newer one.
+  image:
+    repository: docker.io/jauderho/yt-dlp
+    tag: "2026.12.12@sha256:9b0c08585ef921eccd58fcfb2cc27056c2353a9b7cb636b6ba7aae8abe7e00ab"
+    pullPolicy: IfNotPresent
+
+  # A run stops loading after so many minutes or songs, whichever comes first; the next one goes on.
+  minutes: 60
+  perRun: 60
+
+  # Public Spotify playlists to follow; new songs go to the end of the list with the same name:
+  #   - name: party                    # letters, digits and dashes
+  #     title: Party                   # name in Plex; by default the name
+  #     spotify: 37i9dQZF1DX0XUsuxWHRQd   # from the link; the page shows the first 100 songs only
+  # Whole lists, for example an export with ISRC, come through the inbox (README).
+  playlists: []
+  # What somebody puts on this Plex playlist is thrown away and looked for again.
+  wrongVersionPlaylist: Wrong version
+
+  # Secret with a token of the Plex account that gets the playlists.
+  plexToken:
+    secret: ""
+    key: token
+  # Folder of the songs: a claim that Plex mounts too, and the same folder as Plex sees it. It must be a folder of
+  # Plex's music library and none that Lidarr manages.
+  library:
+    existingClaim: ""
+    subPath: local
+    plexPath: /music-local
+  # Folder on the same claim for the list of songs and the daily copies of all playlists.
+  stateSubPath: songs-state
+  networkPolicy:
+    # More hosts on 443, as Cilium toFQDNs selectors, if a newer image needs them.
+    egressFQDNs: []
+
+  resources:
+    requests:
+      cpu: "50m"
+      memory: "128Mi"
+    limits:
+      cpu: "1"
+      memory: "768Mi"
+  nodeSelector: {}

@@ -1,0 +1,53 @@
+{{- if include "k8s-mediamanager.songs.enabled" . }}
+---
+### SONGS: no ingress, egress to YouTube, Spotify's public page and Plex
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: {{ include "k8s-mediamanager.fullname" . }}-songs
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" . "component" "songs") | nindent 4 }}
+spec:
+  description: The job holds the token of Plex; the deny rules undo the namespace baseline for it.
+  endpointSelector:
+    matchLabels:
+      app: songs
+  ingressDeny:
+    - fromEndpoints:
+        - {}
+    - fromEntities:
+        - ingress
+  egress:
+    - toFQDNs:
+        # Search, player and sound of YouTube Music, and its covers.
+        - matchName: music.youtube.com
+        - matchName: www.youtube.com
+        - matchPattern: "*.googlevideo.com"
+        - matchName: lh3.googleusercontent.com
+        - matchName: yt3.googleusercontent.com
+        {{- if .Values.songs.playlists }}
+        - matchName: open.spotify.com
+        {{- end }}
+        {{- with (.Values.songs.networkPolicy).egressFQDNs }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      toPorts:
+        - ports:
+            - port: "443"
+              protocol: TCP
+    - toEndpoints:
+        - matchLabels:
+            app: plex
+      toPorts:
+        - ports:
+            - port: {{ .Values.plex.service.port | quote }}
+              protocol: TCP
+  egressDeny:
+    - toEndpoints:
+        - matchExpressions:
+            - key: app
+              operator: NotIn
+              values: [plex]
+    - toEntities:
+        - kube-apiserver
+{{- end }}

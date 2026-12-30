@@ -52,6 +52,26 @@ spec:
             summary: 'arr-sync: no successful run for two days'
             description: 'Settings, wish list copies and library checks stand still. The CronJob is suspended or its Jobs fail; the log of the last one names the cause.'
         {{- end }}
+        {{- if and (include "k8s-mediamanager.songs.enabled" .) (not .Values.songs.suspend) }}
+        {{- $selector := printf "namespace=\"%s\", cronjob=\"%s\"" .Release.Namespace (include "k8s-mediamanager.songs.name" .) }}
+        # Two days of failures mostly mean that YouTube has changed and the image is too old.
+        - alert: KmmSongsStale
+          expr: >-
+            time() - (
+              max by (namespace, cronjob) (kube_cronjob_status_last_successful_time{ {{- $selector -}} })
+              or max by (namespace, cronjob) (kube_cronjob_created{ {{- $selector -}} })
+            ) > 48 * 3600
+          # Longer than a run may take, so that the run after a failure still counts.
+          for: 2h
+          labels:
+            severity: warning
+            {{- with .Values.global.prometheusRule.dailyAlertLabels }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          annotations:
+            summary: 'songs: no successful run for two days'
+            description: 'Missing songs are not loaded and the playlists in Plex stand still. The last lines of the log name the cause; "load:" mostly means that songs.image needs a newer yt-dlp.'
+        {{- end }}
     - name: kmm-restarts
       rules:
         # KubePodCrashLooping sees only an app that cannot start. One that is killed under load starts again each time.

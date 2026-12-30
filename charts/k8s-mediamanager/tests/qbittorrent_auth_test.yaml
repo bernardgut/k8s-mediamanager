@@ -97,3 +97,39 @@ tests:
       - equal:
           path: spec.template.metadata.annotations["credentials/revision"]
           value: "7"
+---
+suite: qbittorrent, music without seeding
+templates:
+  - templates/qbittorrent/configmap.yaml
+set:
+  qbittorrent.config.auth.password: test-only
+  lidarr.enabled: true
+tests:
+  - it: lets music seed like the rest by default
+    asserts:
+      - matchRegex: {path: 'data["categories.json"]', pattern: '"lidarr": \{\s+"save_path": ""\s+\}'}
+  - it: stops music when it is loaded, and nothing else
+    set:
+      lidarr.seeding: false
+    asserts:
+      - matchRegex:
+          path: data["categories.json"]
+          pattern: '"lidarr": \{\s+"inactive_seeding_time_limit": -1,\s+"ratio_limit": 0,\s+"save_path": "",\s+"seeding_time_limit": -1,\s+"share_limit_action": "Stop"\s+\}'
+      - matchRegex: {path: 'data["categories.json"]', pattern: '"radarr": \{\s+"save_path": ""\s+\}'}
+  - it: stops a further category of Lidarr too, and no other one
+    set:
+      lidarr.seeding: false
+      dataVolumes: {jazz: {existingClaim: my-jazz}}
+      qbittorrent.extraCategories:
+        - {name: lidarr-jazz, volume: jazz, app: lidarr}
+        - {name: tv-jazz, volume: jazz, app: sonarr}
+        - {name: by-hand, volume: jazz}
+    asserts:
+      - matchRegex: {path: 'data["categories.json"]', pattern: '"lidarr-jazz": \{[^}]*"share_limit_action": "Stop"'}
+      - notMatchRegex: {path: 'data["categories.json"]', pattern: '"(tv-jazz|by-hand)": \{[^}]*share_limit_action'}
+  - it: refuses limits with which a stopped download would stay for ever
+    set:
+      lidarr.seeding: false
+      qbittorrent.config.shareLimits.inactiveSeedingMinutes: -1
+    asserts:
+      - failedTemplate: {errorPattern: "lidarr.seeding: false needs qbittorrent.config.shareLimits.inactiveSeedingMinutes of 0 or more"}
