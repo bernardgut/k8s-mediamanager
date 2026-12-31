@@ -82,6 +82,15 @@ LANGUAGES = {"en": "eng", "fr": "fre", "de": "ger", "it": "ita", "es": "spa", "p
              "da": "dan", "no": "nor", "fi": "fin", "is": "ice", "pl": "pol", "cs": "cze", "hu": "hun", "ro": "rum",
              "el": "gre", "ru": "rus", "uk": "ukr", "tr": "tur", "he": "heb", "ja": "jpn", "zh": "chi", "ko": "kor"}
 ENGLISH = "eng"
+# The same languages as Wikidata numbers them; some have several numbers.
+ITEMS = dict(zip("Q1860 Q150 Q188 Q652 Q1321 Q5146 Q7411 Q9027 Q9035 Q9043 Q1412 Q294 Q809 Q9056 Q9067 Q7913 Q9129"
+                 " Q7737 Q8798 Q256 Q9288 Q5287 Q7850 Q9176".split(), LANGUAGES)) | {
+                     "Q7976": "en", "Q7979": "en", "Q25167": "no", "Q25164": "no", "Q727694": "zh", "Q9192": "zh"}
+# Its items for an edition, and for what stands for several books: a series of novels or books, a trilogy.
+EDITION, SERIES_ITEMS = "Q3331189", {"Q1667921", "Q277759", "Q13593966"}
+# Articles that some sites leave out at the beginning of a title.
+ARTICLE = re.compile(r"^(?:(?:le|la|les|une?|der|die|das|eine?|el|los|las|il|lo|gli|de|het|een)\s+|l['’])(?=\w)",
+                     re.IGNORECASE)
 MINUTE, HOUR, DAY = 60, 3600, 86400
 
 
@@ -106,6 +115,8 @@ def fold(text):
     """Return text in small letters, without accents and punctuation, its words one space apart."""
     text = unicodedata.normalize("NFKD", text.casefold().translate(LETTERS))
     text = "".join(char for char in text if not unicodedata.combining(char))
+    # Open Library writes many a French title with a space behind the apostrophe.
+    text = re.sub(r"\b([dl])['’‘`´] (?=\w)", r"\1", text)
     return " ".join(re.sub(r"[\W_]+", " ", re.sub(r"['’‘`´]", "", text)).split())
 
 
@@ -344,8 +355,10 @@ def fits(book, request):
     derived, asked = mentions(DERIVED, book["title"]), mentions(DERIVED, request["title"])
     if derived < asked or derived > (asked or mentions(DERIVED, request.get("subtitle") or "")):
         return False
-    # Two scripts cannot be compared. The site has found "Homer" among the other names of "Ὅμηρος" then.
-    return is_by(book, request) or is_latin(author_of(book)) != is_latin(" ".join(request["authors"]))
+    # Two scripts cannot be compared, unless the request has the name in both. The site has found "Homer" among the
+    # other names of "Ὅμηρος" then.
+    return is_by(book, request) or bool(request["authors"]) and all(
+        is_latin(author) != is_latin(author_of(book)) for author in request["authors"])
 
 
 def in_library(book):
@@ -367,12 +380,14 @@ class Translated(typing.NamedTuple):
         title: The title it mostly has there, without a subtitle.
         english: The title it mostly has in English, or nothing when that is the same, as with "Les Misérables".
         names: The language of each of its titles, by the key of the title.
+        authors: More names of its authors, also in the script of that language.
     """
 
     language: str
     title: str
     english: str
     names: dict
+    authors: tuple = ()
 
 
 def usual_title(titles):
@@ -399,9 +414,10 @@ def translated(work, editions):
     # Some editions are filed under the wrong language, so the share of the editions with a title decides.
     shares = [{key: number / len(titles) for key, number in collections.Counter(map(title_key, titles)).items()}
               for titles in (own, english)]
+    # A few editions of a famous book are filed under another one by its author, so a rare title says nothing.
     names = {**dict.fromkeys(map(title_key, (work, *originals)), language),
              **{key: language if shares[0].get(key, 0) >= shares[1].get(key, 0) else ENGLISH
-                for key in {*shares[0], *shares[1]}}}
+                for key in {*shares[0], *shares[1]} if max(share.get(key, 0) for share in shares) >= 0.02}}
     title = usual_title(own)
     alike = shares[1].get(title_key(title), 0) > 0.2
     return Translated(language, title, "" if alike else usual_title(english), names)
@@ -799,9 +815,176 @@ class OpenLibrary:
         return self.known[number]
 
 
+class Wikidata:
+    """What Wikidata knows about the original of a book.
+
+    Open Library has many a translation as a work of its own, which does not say what it was translated from.
+    """
+
+    def __init__(self, url):
+        """Prepare a client without an account."""
+        self.api = Api(url.rstrip("/"))
+        self.api.headers = {"User-Agent": "book-requests"}
+        self.known = {}
+        # Since when it has given no answer.
+        self.silent = None
+
+    def original(self, title, authors):
+        """Return what Wikidata says about the original of a book, as translated does.
+
+        It is None for a book that was written in English and for one that Wikidata does not know.
+
+        Args:
+            title: The title of the book in any language.
+            authors: The names of its authors.
+
+        Raises:
+            Later: The site does not answer.
+        """
+        asked = title, *authors
+        if asked not in self.known:
+            short = main_title(title)
+            searches = [lambda name=name: self._named(name) for name in dict.fromkeys((title, short))]
+            # A name without its article, or one that many things share, is only found together with the author.
+            searches.append(lambda: self._mentioned(short, authors[0]))
+            found = (self._find(search(), title, authors) for search in searches)
+            self.known[asked] = next(filter(None, found), None)
+            self.silent = None
+        found = self.known[asked]
+        return found if found and found.language != ENGLISH else None
+
+    def _named(self, name):
+        """Return the items with an English name that begins like this one, or with the whole of it in any language."""
+        return self._call("search", action="wbsearchentities", search=name, language="en", type="item", limit=50)
+
+    def _mentioned(self, title, author):
+        """Return the items that have an author and mention the words of a title and a surname, without translations."""
+        words = re.sub(r"[^\w'’ ]+", " ", unicodedata.normalize("NFC", title))
+        surname = next(iter(name_words(author)[-1:]), "")
+        rows = self._call("query", action="query", list="search", srlimit=10,
+                          srsearch=f"{words} {surname} haswbstatement:P50 -haswbstatement:P629")["search"]
+        return [{"id": row["title"]} for row in rows]
+
+    def _find(self, hits, title, authors):
+        """Return what the best known book with a title by one of the authors says, or None."""
+        words = {word for author in authors for word in name_words(author)}
+        # Many things can have the title of a book, but the description of a book mostly names its author.
+        near = sorted(hits, key=lambda hit: words.isdisjoint(fold(hit.get("description") or "").split()))[:10]
+        # An edition or a translation has an item of its own, which tells its own language.
+        books = [item for item in self._items([hit["id"] for hit in hits if hit in near], "labels|aliases|claims")
+                 if _said(item, "P407") and not _said(item, "P629") and EDITION not in _said(item, "P31")]
+        # A series can have the titles of its volumes as other names, but fewer languages know it than a book.
+        books.sort(key=lambda item: -len(item.get("labels") or {}))
+        people = {item["id"]: _names(item) for item in self._items(
+            {person for item in books for person in _said(item, "P50")}, "labels|aliases")}
+        people = {number: names for number, names in people.items()
+                  if any(same_author(name, author) for rows in names.values() for name in rows for author in authors)}
+        half = title_key(main_title(title))
+        for item in books:
+            book = _book_of(item, [people[person] for person in _said(item, "P50") if person in people])
+            if book and title_key(title) in book.names:
+                return book
+            if book and half in book.names:
+                # The first half of a title can be the name of a series.
+                return None if SERIES_ITEMS.intersection(_said(item, "P31")) else book
+        return None
+
+    def _items(self, numbers, props):
+        """Return items in their order."""
+        if not numbers:
+            return []
+        items = self._call("entities", action="wbgetentities", ids="|".join(list(numbers)[:50]), props=props,
+                           languages="|".join(("mul", *LANGUAGES, "en-gb", "pt-br", "nb", "nn", "zh-hans", "zh-hant")))
+        return [items[number] for number in numbers if number in items]
+
+    def _call(self, field, **query):
+        """Return a field of an answer, waiting a little while the site asks for a slower pace."""
+        path = "/w/api.php?" + urllib.parse.urlencode({**query, "format": "json", "formatversion": 2})
+        # Other requests wait meanwhile, so a site that is silent already gets one try.
+        tries = 4 if self.silent is None else 1
+        while True:
+            tries -= 1
+            try:
+                answer = self.api.get(path) or {}
+                if field in answer:
+                    return answer[field]
+                reason, wait = (answer.get("error") or {}).get("info", "an answer without content"), 10
+            except Fail as error:
+                reason, wait = error.message, getattr(error, "retry_after", 0)
+            if not tries or not wait:
+                break
+            time.sleep(min(wait, MINUTE))
+        # A day later it is another failure.
+        if self.silent is None or time.monotonic() > self.silent + DAY:
+            self.silent = time.monotonic()
+        raise Later(f"no answer from Wikidata: {reason}")
+
+
+def _said(item, claim):
+    """Return what an item of Wikidata says in a claim, the preferred first; of another item only its number."""
+    rows = [row for row in (item.get("claims") or {}).get(claim, [])
+            if row["rank"] != "deprecated" and "datavalue" in row["mainsnak"]]
+    values = [row["mainsnak"]["datavalue"]["value"] for row in sorted(rows, key=lambda row: row["rank"] != "preferred")]
+    return [value.get("id") or value for value in values]
+
+
+def _language(code):
+    """Return a language of Wikidata as BookOrbit names it, without a country or a script."""
+    return {"nb": "no", "nn": "no"}.get(code, code.partition("-")[0])
+
+
+def _names(item):
+    """Return the names of an item of Wikidata by language, the main one first."""
+    names, labels = {}, {code: label["value"] for code, label in (item.get("labels") or {}).items()}
+    for code, label in labels.items():
+        names.setdefault(_language(code), []).append(label)
+    for code, rows in (item.get("aliases") or {}).items():
+        # The name for multiple languages is that of every language without one of its own.
+        names.setdefault(_language(code), [labels["mul"]] if "mul" in labels else []).extend(
+            row["value"] for row in rows)
+    return names
+
+
+def _book_of(item, authors):
+    """Return what an item of Wikidata says about a book, as translated does but also for English, or None.
+
+    Args:
+        item: The item.
+        authors: The names of each of its authors that somebody asks for, by language.
+    """
+    names, titles = _names(item), {}
+    for title in _said(item, "P1476"):
+        titles.setdefault(_language(title["language"]), title["text"])
+    # The language can be that of an older time, such as Early Modern Spanish. A single title has the one of today.
+    codes = [ITEMS[number] for number in _said(item, "P407") if number in ITEMS] or list(titles)[:len(titles) == 1]
+    code = next(iter(codes), None)
+    # Some English books have the language of a translation there, but still their English title.
+    if "en" in codes or "en" in titles and code not in titles:
+        code = "en"
+    # The stated title is often an old spelling or a slip, so the name of the item comes first.
+    own = [*names.get(code, []), *([titles[code]] if code in titles else names.get("mul", []))]
+    if not authors or not own or code not in LANGUAGES:
+        return None
+    english, first = names.get("en") or names.get("mul") or own[:1], [own[0], titles.get(code, own[0])]
+    # The English names often include the title of the original, so that is entered last.
+    known = {title_key(main_title(name)): language for language, rows in (
+        (LANGUAGES[code], [ARTICLE.sub("", name) for name in own]), (LANGUAGES[code], own), (ENGLISH, english),
+        (LANGUAGES[code], first)) for name in rows}
+    alike = title_key(main_title(english[0])) in {title_key(main_title(name)) for name in first}
+    return Translated(
+        LANGUAGES[code], main_title(own[0]), "" if alike else main_title(english[0]), known,
+        tuple(dict.fromkeys(name for rows in authors for key in (code, "en", "mul") for name in rows.get(key, []))))
+
+
 def _is_work(book):
     """Tell whether a book of the search is a work of Open Library."""
     return book["foreignBookId"].startswith("OL")
+
+
+def _is_volume(book):
+    """Tell whether a number behind the title of a book makes it one of several volumes."""
+    rest = book["title"][len(main_title(book["title"])):]
+    return bool(re.search(r"\d", rest) or VOLUME.search(rest))
 
 
 def _best_first(books, request):
@@ -864,6 +1047,7 @@ class Link:
         self.originals = config.get("originals") or []
         self.original_only = config.get("originalOnly") or []
         self.open_library = OpenLibrary(config.get("openLibrary", "https://openlibrary.org"))
+        self.wikidata = Wikidata(config.get("wikidata", "https://www.wikidata.org"))
         self.check_seconds = config.get("checkSeconds", 5 * MINUTE)
         self.next_check = 0
         self.known = {}
@@ -948,14 +1132,14 @@ class Link:
         if book is None:
             names = ", ".join(f'"{near["title"]}" by {author_of(near) or "?"}' for near in closest)
             return self._turn_down(request, CLOSEST.format(names) if names else NOTHING)
-        book, language, other = self._editions(request, book, closest)
+        asked, (book, language, other) = book, self._editions(request, book, closest)
         title, author = book["title"], author_of(book) or " ".join(request["authors"][:1])
         if not author:
             return self._turn_down(request, NAMELESS)
         rows = self.bindery.listed(title, author)
         # The volumes of a series can have one title, so without the stated subtitle only the record itself counts.
         wish = wanted_title(request)
-        same = in_library(book) or _titled([book], wish.whole, wish.volume)
+        same = in_library(book) or book is not asked or _titled([book], wish.whole, wish.volume)
         if same and any(kind in row["formats"] for row in rows):
             log(f"request {number}, {what}: Bindery has it already, as {title} by {author}")
             if other:
@@ -1005,41 +1189,82 @@ class Link:
             language to ask Bindery for; and None or the other edition, which is the original or the English one: its
             language, its title, and the record of it if that is known already.
         """
-        def size(near):
-            return len(near.get("isbns") or [])
-
         one_title = False
-        # The real work has the most ISBNs, its doubles only a few; Bindery shows 100 of them at most.
-        own_work, least = ([book], size(book)) if _is_work(book) else ([], 0)
-        works = [near for near in closest if _is_work(near) and size(near) >= least and near not in own_work]
-        active = self.originals or self.original_only
-        for work in [*own_work, *sorted(works, key=size, reverse=True)[:3]] if active else []:
-            found = self.open_library.original(work)
-            own = found and found.names.get(title_key(main_title(book["title"])))
+        for found, records in self._originals(request, book, closest):
+            key = title_key(main_title(book["title"]))
+            own = found.names.get(key)
             if not own or found.language not in LANGUAGES.values():
                 continue
-            fits = found.names.get(title_key(main_title(work["title"])))
+            two_titles = key != title_key(found.title) if own == ENGLISH else found.english
+            other, title = (found.language, found.title) if own == ENGLISH else (ENGLISH, found.english)
+            record = next((near for near in records if not _is_volume(near)
+                           and found.names.get(title_key(main_title(near["title"]))) == other), None)
             if found.language in self.original_only:
-                if own == ENGLISH and found.english and not in_library(book):
-                    original = work if fits == found.language else self._record(request, found.title, found.language)
+                if own == ENGLISH and two_titles and not in_library(book):
+                    original = record or self._record(request, title, other)
                     if original:
-                        return original, None if in_library(original) else found.language, None
-                    log(f"request {request['id']}: Bindery knows no record of the original, {found.title}")
+                        return original, None if in_library(original) else other, None
+                    log(f"request {request['id']}: Bindery knows no record of the original, {title}")
                     return book, own, None
                 return book, request["language"] if in_library(book) else found.language, None
             if not {found.language, "any"} & set(self.originals):
                 continue
-            if not found.english:
+            if not two_titles:
                 one_title = True
                 continue
-            other, title = (found.language, found.title) if own == ENGLISH else (ENGLISH, found.english)
             # Bindery never changes the language of a book that is there.
             language = request["language"] if in_library(book) else own
-            return book, language, (other, title, work if fits == other else None)
+            return book, language, (other, title, record)
         if one_title:
             log(f"request {request['id']}: {book['title']} has one title in both languages, and Bindery keeps one book "
                 "of a title")
         return book, request["language"], None
+
+    def _originals(self, request, book, closest):
+        """Yield what the sites say about the original of a book, each time with the records that can be its editions.
+
+        Wikidata decides about a book it knows, and the request gets more names of its authors from there. Open Library
+        is asked for the work itself and the largest others by the author. It decides about the other books.
+        """
+        def size(near):
+            return len(near.get("isbns") or [])
+
+        if not self.originals and not self.original_only:
+            return
+        key = title_key(main_title(book["title"]))
+        known = self._ask_wikidata(request)
+        own = known and known.names.get(key)
+        if own:
+            # In another script only these names tell the author from others.
+            request["authors"] = [*request["authors"], *known.authors]
+        near = [other for other in _best_first(closest, request) if _is_work(other) or in_library(other)]
+        if own and any(known.names.get(title_key(main_title(other["title"])), own) != own for other in near):
+            yield known, near
+        # The real work has the most ISBNs, its doubles only a few; Bindery shows 100 of them at most.
+        own_work, least = ([book], size(book)) if _is_work(book) else ([], 0)
+        works = [other for other in closest if _is_work(other) and size(other) >= least and other not in own_work]
+        # For a book that Wikidata knows it only adds an English title, or a Russian or Japanese one in Latin letters.
+        more = not own or not known.english or not is_latin(known.title)
+        for work in [*own_work, *sorted(works, key=size, reverse=True)[:3]] if more else []:
+            found = self.open_library.original(work)
+            if found and (not own or (found.language, found.names.get(key)) == (known.language, own)):
+                yield found, [work]
+        if own:
+            yield known, near
+
+    def _ask_wikidata(self, request):
+        """Return what Wikidata says about the book of a request, or None, also when it is silent for an hour."""
+        wish = wanted_title(request)
+        if wish.strict or mentions(FORM, request["title"]) or not request["authors"]:
+            # The title names a volume or another form of the book.
+            return None
+        try:
+            return self.wikidata.original(wish.sure and wish.volume or wish.whole, request["authors"])
+        except Later as error:
+            if time.monotonic() < self.wikidata.silent + HOUR:
+                raise
+            log(f"WARNING request {request['id']}: the original may stay unknown: {error.message}")
+            return None
 
     def _record(self, request, title, language):
         """Return the record of another edition of the book of a request, or None."""

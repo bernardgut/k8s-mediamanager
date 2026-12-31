@@ -438,6 +438,10 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.20.1: with `bookRequests.originals` or `originalOnly` the requests helper now asks Wikidata first, because
+Open Library keeps many translations as works of their own that do not name the original. Its network policy allows the
+new host.
+
 Upgrading to 2.20.0: new and off by default, `bookRequests.originalOnly`: languages that everybody reads, whose books come
 in the original only ([requests](#books-requests)).
 
@@ -762,15 +766,17 @@ kubectl create secret generic my-book-requests -n <namespace> \
   comes. For a record of Hardcover's, Bindery lists the author a second time. It cannot search for a narrator that
   somebody asks for, and the note on the request says so.
 - **Original and English.** With `originals: [any]` a book that was not written in English comes twice: in its own
-  language and in English, whichever of the two somebody asks for. `[fre, ger]` does so for French and German books only.
-  The helper asks Open Library which language the translations were made from. The two are separate books in both apps,
-  and the note on the request names the second one. The person gets a notice only for the book of the request.
-  When a site gives no answer about the second one, its order follows within a day, and the first one does not wait.
-  It cannot bring both when they have one title, like *Solaris*, because Bindery keeps one book of a title for an
-  author; when no site knows the original language; or when no indexer has the other edition. That one stays wanted, and
-  every search for it counts against the daily limits of the indexers. Bindery searches twice a day by itself, so set
-  `search.interval: 72h` under `bindery.config.settings`, in force after a restart of Bindery. Books added in Bindery
-  itself come as they are.
+  language and in English, whichever of the two somebody asks for. `[fre, ger]` does so for French and German books
+  only. Wikidata tells the helper in which language a book was written. For books that it does not know or calls
+  English, the translations at Open Library do. The two are separate books in both apps, and the note on the request
+  names the second one. The person gets a notice only for the book of the request. When Wikidata gives no answer,
+  requests wait for it, but only for an hour. When Bindery's sites give none about the second one, its order follows
+  within a day, and the first one does not wait. It cannot bring both when they have one title, like *Solaris*, because
+  Bindery keeps one book of a title for an author: the edition in the language of the request comes then, mostly the
+  English one. Nor can it when no site knows the original language, or when no indexer has the other edition. That one
+  stays wanted, and every search for it counts against the daily limits of the indexers. Bindery searches twice a day by
+  itself, so set `search.interval: 72h` under `bindery.config.settings`, in force after a restart of Bindery. A comic or
+  a short edition of a book comes as somebody asks for it, and books added in Bindery itself come as they are.
 - **Original only.** `originalOnly: [fre]` is for languages that everybody reads: a French book comes in French alone,
   also when somebody picks its English edition, which BookOrbit often shows first. It wins over `originals`, so
   `originals: [any]` with it means: the original always, and English too when it is neither English nor French. A book
@@ -916,7 +922,7 @@ of these pods therefore also carry deny rules:
 | BookOrbit | the gateway, its settings job, the requests helper | the database, its add-ons, `bookorbit.networkPolicy.egressFQDNs` |
 | metadata add-on | BookOrbit | `bookorbit.metadataProviders.<name>.egressFQDNs` |
 | settings job | nobody | its app |
-| requests helper | nobody | Bindery, BookOrbit; with `bookRequests.originals` or `originalOnly` also `openlibrary.org` |
+| requests helper | nobody | Bindery, BookOrbit; with `bookRequests.originals` or `originalOnly` also `www.wikidata.org` and `openlibrary.org` |
 | manga job | nobody | qBittorrent, the host of `manga.url` |
 | comics job | nobody | the host of `comics.url`, `comics.networkPolicy.egressFQDNs` |
 

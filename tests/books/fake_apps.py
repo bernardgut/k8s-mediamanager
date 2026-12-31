@@ -1123,6 +1123,81 @@ class FakeOpenLibrary(FakeApp):
         return {"size": len(self.works[work]), "entries": self.works[work][:int(call.query["limit"])]}
 
 
+# -- Wikidata ----------------------------------------------------------------------------------------
+class FakeWikidata(FakeApp):
+    """The items that Wikidata has of books and people, the best known first."""
+
+    def __init__(self):
+        """Start without any item."""
+        super().__init__()
+        self.items = {}
+
+    def know(self, number, names, about="", **claims):
+        """Add an item.
+
+        Args:
+            number: Its number.
+            names: Its names by language, the label before the aliases.
+            about: Its description in English.
+            claims: What it says by number of the claim: other items, or pairs of a language and a text.
+        """
+        self.items[number] = {
+            "id": number, "about": about,
+            "labels": {code: {"language": code, "value": rows[0]} for code, rows in names.items() if rows},
+            "aliases": {code: [{"language": code, "value": name} for name in rows[1:]] for code, rows in names.items()},
+            "claims": {claim: [{"rank": "normal", "mainsnak": {"snaktype": "value", "datavalue": {
+                "value": {"id": value} if isinstance(value, str) else {"language": value[0], "text": value[1]}}}}
+                               for value in values] for claim, values in claims.items()}}
+
+    def error(self, status, text, **more):
+        """Return an error in the shape of the site."""
+        return Reply(status, {"error": {"code": "error", "info": text}, **more})
+
+    @route(r"GET /w/api\.php")
+    def _api(self, call):
+        query = call.query
+        assert (query["format"], query["formatversion"]) == ("json", "2")
+        return {"wbsearchentities": self._search, "wbgetentities": self._entities,
+                "query": self._full_text}[query["action"]](query)
+
+    def _search(self, query):
+        """Return the items with a name that begins with a text; in the other languages it must be the whole name."""
+        assert query["type"] == "item" and int(query["limit"]) <= 50
+        term, hits = query["search"].casefold(), []
+        for item in self.items.values():
+            names = [(code, label["value"].casefold()) for code, label in item["labels"].items()]
+            names += [(code, row["value"].casefold()) for code, rows in item["aliases"].items() for row in rows]
+            if any(name == term or code in (query["language"], "mul") and name.startswith(term)
+                   for code, name in names):
+                hits.append({"id": item["id"], **({"description": item["about"]} if item["about"] else {})})
+        return {"search": hits[:int(query["limit"])], "success": 1}
+
+    def _full_text(self, query):
+        """Return the items with an author that have all words of a text in their names or their description."""
+        text = re.fullmatch(r"(.+) haswbstatement:P50 -haswbstatement:P629", query["srsearch"])[1]
+        assert query["list"] == "search" and int(query["srlimit"]) <= 50
+        hits = []
+        for number, item in self.items.items():
+            names = [label["value"] for label in item["labels"].values()]
+            names += [row["value"] for rows in item["aliases"].values() for row in rows]
+            if "P50" in item["claims"] and "P629" not in item["claims"] and (
+                    set(_words(text)) <= set(_words(" ".join([*names, item["about"]])))):
+                hits.append({"ns": 0, "title": number})
+        return {"batchcomplete": True, "query": {"search": hits[:int(query["srlimit"])]}}
+
+    def _entities(self, query):
+        """Return the asked parts of items."""
+        numbers, codes = query["ids"].split("|"), query["languages"].split("|")
+        assert len(numbers) <= 50 and len(codes) <= 50
+        answer = {}
+        for number in numbers:
+            item = self.items.get(number)
+            answer[number] = {"id": number, **({"missing": ""} if item is None else {
+                part: {key: rows for key, rows in item[part].items() if part == "claims" or key in codes}
+                for part in query["props"].split("|")})}
+        return {"entities": answer, "success": 1}
+
+
 # -- BookOrbit ---------------------------------------------------------------------------------------
 def _bool(value):
     """Tell whether value is a boolean."""

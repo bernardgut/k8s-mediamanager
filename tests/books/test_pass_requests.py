@@ -15,7 +15,7 @@ from unittest import mock
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from fake_apps import FakeBindery, FakeBookOrbit, FakeOpenLibrary, Reply  # noqa: E402
+from fake_apps import FakeBindery, FakeBookOrbit, FakeOpenLibrary, FakeWikidata, Reply  # noqa: E402
 from test_apply_config import CHART, Clock, JobTest, SharedTls  # noqa: E402
 
 _spec = importlib.util.spec_from_file_location("pass_requests", CHART / "files" / "books" / "pass_requests.py")
@@ -117,8 +117,8 @@ class EditionTest(HelperTest):
     def setUp(self):
         """Let the sites know a French novel, whose English edition has a record at Google Books only."""
         super().setUp()
-        self.site = self.serve(FakeOpenLibrary())
-        self.config.update(originals=["any"], openLibrary=self.site.url)
+        self.site, self.wiki = self.serve(FakeOpenLibrary()), self.serve(FakeWikidata())
+        self.config.update(originals=["any"], openLibrary=self.site.url, wikidata=self.wiki.url)
         self.bindery.know("OL1W", "L’étranger", "Albert Camus", "9782070360024", "9780679720201")
         self.bindery.know("gb:en", *self.STRANGER, "9780679720201", language="eng")
         self.bindery.know("gb:fr", "L'Étranger", "Albert Camus", "9782070360024", language="fre")
@@ -164,10 +164,13 @@ class EditionTest(HelperTest):
         self.config["originalOnly"] = ["fre"]
         french, german = ("OL1W", "ebook", "fre"), [("OL6W", "ebook", "ger"), ("gb:perfume", "ebook", "eng")]
         for title, author, language, originals, orders in (
-                ("L'Étranger", "Albert Camus", "fr", ["any"], [french]), ("L'Étranger", "Albert Camus", "en", [], [french]),
-                ("The Stranger", "Albert Camus", "en", ["any"], [french]), ("The Stranger", "Albert Camus", None, [], [french]),
+                ("L'Étranger", "Albert Camus", "fr", ["any"], [french]),
+                ("L'Étranger", "Albert Camus", "en", [], [french]),
+                ("The Stranger", "Albert Camus", "en", ["any"], [french]),
+                ("The Stranger", "Albert Camus", None, [], [french]),
                 ("Candide", "Voltaire", "en", ["any"], [("OL2W", "ebook", "fre")]),
-                ("Das Parfum", "Patrick Süskind", "en", ["any"], german), ("Das Parfum", "Patrick Süskind", "de", [], [("OL6W", "ebook", "de")])):
+                ("Das Parfum", "Patrick Süskind", "en", ["any"], german),
+                ("Das Parfum", "Patrick Süskind", "de", [], [("OL6W", "ebook", "de")])):
             with self.subTest(title=title, language=language, originals=originals):
                 self.bindery.library.clear()
                 self.bindery.requests.clear()
@@ -197,6 +200,32 @@ class EditionTest(HelperTest):
         request = self.bookorbit.ask(*self.STRANGER, language="en")
         self.look()
         self.assertEqual(([], "available"), (self.handed_in(), request["status"]))
+
+    def test_edition_under_the_wrong_work(self):
+        """Pass over a work under which only a few editions of another book by the author are filed."""
+        for work, own, english, isbns in (("OL11W", "Le Comte de Monte-Cristo", "The Count of Monte Cristo", 9),
+                                          ("OL12W", "Les Trois Mousquetaires", "The Three Musketeers", 8)):
+            self.bindery.know(work, own, "Alexandre Dumas", *(f"{work}{number}" for number in range(isbns)),
+                              also="The Three Musketeers")
+            for _ in range(120):
+                self.site.print(work, own, "fre")
+                self.site.print(work, english, "eng", "fre")
+        for _ in range(2):
+            self.site.print("OL11W", "The Three Musketeers", "eng", "fre")
+        self.bindery.know("OL13W", "The three musketeers", "Alexandre Dumas")
+        self.config["originalOnly"] = ["fre"]
+        self.bookorbit.ask("The Three Musketeers", "Alexandre Dumas")
+        self.look()
+        self.assertEqual([("OL12W", "ebook", "fre")], self.handed_in())
+        # Three editions of a hundred are enough for another English title of the book itself.
+        for _ in range(3):
+            self.site.print("OL12W", "Three Guardsmen", "eng", "fre")
+        self.bindery.know("OL14W", "Three Guardsmen", "Alexandre Dumas")
+        self.bindery.known_books[1]["also"] = "Three Guardsmen"
+        self.bindery.library.clear()
+        self.bookorbit.ask("Three Guardsmen", "Alexandre Dumas")
+        self.look()
+        self.assertEqual("OL12W", self.handed_in()[-1][0])
 
     def test_work_without_a_title(self):
         """Go on when Open Library has lost the title of a work, and when it does not know the work any more."""
@@ -329,7 +358,8 @@ class EditionTest(HelperTest):
             for _ in range(30):
                 link.look()
                 self.clock.sleep(HOUR)
-        self.assertEqual(1, out.getvalue().count("WARNING request 1: The Stranger is not ordered: no answer from googlebooks"))
+        self.assertEqual(1, out.getvalue().count(
+            "WARNING request 1: The Stranger is not ordered: no answer from googlebooks"))
         self.assertEqual((24, {}), (out.getvalue().count("the order of The Stranger waits"), link.others))
 
     def test_second_edition_that_fails(self):
@@ -375,6 +405,464 @@ class EditionTest(HelperTest):
                            "held": "WARNING request 1: the English edition, The Stranger, is pending"}[step])
                 self.assertEqual(('approved', 'Looking for "L’étranger" by Albert Camus.'),
                                  (request["status"], request["decisionNote"]))
+
+
+class WikidataTest(HelperTest):
+    """Books whose original Open Library does not name, because it has the translation as a work of its own."""
+
+    LILY = ("The Lily of the Valley", "Honoré de Balzac")
+    LYS = ("OL2W", "ebook", "fre")
+    API = "GET /w/api.php"
+
+    def setUp(self):
+        """Let the sites know a French and a Russian novel, each with a double that has only the English title."""
+        super().setUp()
+        self.site, self.wiki = self.serve(FakeOpenLibrary()), self.serve(FakeWikidata())
+        self.config.update(originals=["any"], originalOnly=["fre"], openLibrary=self.site.url, wikidata=self.wiki.url)
+        self.bindery.LANGUAGES = (*self.bindery.LANGUAGES, "rus")
+        for number, title, author, *isbns in (
+                ("OL1W", "Lily of the Valley", "Honore de Balzac"),
+                ("OL2W", "Le lys dans la vallée", "Honoré de Balzac", "1", "2"),
+                ("OL3W", "Dead Souls", "Nikolai Gogol", "3"), ("OL4W", "Мёртвые души", "Николай Гоголь", "4", "5")):
+            self.bindery.know(number, title, author, *isbns, also="Dead Souls Nikolai Gogol Мёртвые души")
+        self.site.print("OL1W", "Lily of the Valley", "eng")
+        self.site.print("OL3W", "Dead Souls", "eng")
+        self.wiki.know("Q9711", {"mul": ["Honoré de Balzac"]})
+        self.wiki.know("Q43718", {"en": ["Nikolai Gogol"], "ru": ["Николай Гоголь"]})
+        lys = "Le Lys dans la vallée"
+        self.wiki.know("Q2", {"en": ["The Lily of the Valley", lys], "fr": [lys]}, "novel by Honoré de Balzac",
+                       P50=["Q9711"], P407=["Q150"], P1476=[("fr", lys)])
+        self.wiki.know("Q3", {"en": ["Dead Souls"], "ru": ["Мёртвые души"]}, "novel by Nikolai Gogol", P50=["Q43718"],
+                       P407=["Q7737"], P1476=[("ja", "死せる魂"), ("ru", "Мёртвые души")])
+
+    def orders(self, title, author, language="en", **more):
+        """Return what the helper hands in for a request."""
+        self.bindery.library.clear()
+        self.bindery.requests.clear()
+        before = len(self.handed_in())
+        self.bookorbit.ask(title, author, language=language, **more)
+        self.look()
+        return self.handed_in()[before:]
+
+    def book(self, number, names, author, language, *records, **claims):
+        """Let Wikidata know a book of an author, and Bindery's sites some records of it."""
+        person = f"Q9{number[1:]}"
+        self.wiki.know(person, {"en": [author]})
+        self.wiki.know(number, names, f"book by {author}", **{"P50": [person], "P407": [language], **claims})
+        for work, title, *isbns in records:
+            self.bindery.know(work, title, author, *isbns)
+
+    def test_original(self):
+        """Order what the rule for the language of the book says, whichever title somebody asks for."""
+        for title, author, language, orders in (
+                (*self.LILY, "en", [self.LYS]), ("Lily of the Valley", "Honoré de Balzac", None, [self.LYS]),
+                ("The Lily of the Valley: A Novel", "Balzac", "en", [self.LYS]),
+                ("Le lys dans la vallée", "Honoré de Balzac", "fr", [self.LYS]),
+                ("Le lys dans la vallée", "Honoré de Balzac", "en", [self.LYS]),
+                ("Dead Souls", "Nikolai Gogol", "en", [("OL3W", "ebook", "eng"), ("OL4W", "ebook", "rus")]),
+                ("Мёртвые души", "Nikolai Gogol", "en", [("OL4W", "ebook", "rus"), ("OL3W", "ebook", "eng")])):
+            with self.subTest(title=title, language=language):
+                self.assertEqual(orders, self.orders(title, author, language))
+
+    def test_both_editions(self):
+        """Order a French book in both languages where only English is a language that everybody reads."""
+        self.config["originalOnly"] = []
+        self.assertEqual([("OL1W", "ebook", "eng"), self.LYS], self.orders(*self.LILY))
+        self.config["originals"] = ["ger"]
+        self.assertEqual([("OL1W", "ebook", None)], self.orders(*self.LILY))
+        self.wiki.calls.clear()
+        self.config["originals"] = []
+        self.assertEqual(([("OL1W", "ebook", None)], []), (self.orders(*self.LILY), self.wiki.calls))
+
+    def test_two_sites_that_differ(self):
+        """Believe Wikidata, whether Open Library names another language or takes the English title for the original."""
+        for title, language in (("Das Maiglöckchen", "ger"), ("Lily of the Valley", "fre")):
+            with self.subTest(language=language):
+                self.site.works["OL1W"] = []
+                self.site.print("OL1W", title, language)
+                self.site.print("OL1W", "The Valley's Lily", "eng", language)
+                self.assertEqual([self.LYS], self.orders(*self.LILY))
+        # The search with the English title does not find the original.
+        self.bindery.known_books[3]["also"] = ""
+        self.site.works["OL3W"] = []
+        self.site.print("OL3W", "Dead Souls", "rus")
+        self.site.print("OL3W", "Ghosts", "eng", "rus")
+        self.assertEqual([("OL3W", "ebook", "eng"), ("OL4W", "ebook", "rus")],
+                         self.orders("Dead Souls", "Nikolai Gogol"))
+
+    def test_more_from_open_library(self):
+        """Take from Open Library what Wikidata does not know: a title in Latin letters and an English title."""
+        self.book("Q161531", {"en": ["War and Peace"], "ru": ["Война и мир"]}, "Leo Tolstoy", "Q7737",
+                  ("OL5W", "War and Peace"), ("OL6W", "Voĭna i mir", "6", "7"))
+        self.bindery.known_books[-1]["also"] = "War and Peace"
+        self.book("Q1", {"mul": ["Krabat"]}, "Otfried Preußler", "Q188", ("OL8W", "Krabat"),
+                  ("OL9W", "The Satanic Mill"))
+        for work, own, english, language in (("OL6W", "Voĭna i mir", "War and Peace", "rus"),
+                                             ("OL8W", "Krabat", "The Satanic Mill", "ger")):
+            self.site.print(work, own, language)
+            self.site.print(work, english, "eng", language)
+        for title, author, orders in (
+                ("War and Peace", "Leo Tolstoy", [("OL5W", "ebook", "eng"), ("OL6W", "ebook", "rus")]),
+                ("Krabat", "Otfried Preußler", [("OL8W", "ebook", "ger"), ("OL9W", "ebook", "eng")])):
+            self.assertEqual(orders, self.orders(title, author))
+        # Without that, a book of one title is ordered once.
+        self.site.works.clear()
+        self.assertEqual([("OL8W", "ebook", None)], self.orders("Krabat", "Otfried Preußler"))
+
+    def test_author_in_another_script(self):
+        """Tell the author from somebody who has written about the book."""
+        self.bindery.known_books = [book for book in self.bindery.known_books if book["foreignBookId"] != "OL4W"]
+        self.bindery.know("OL5W", "Мёртвые души", "", "5", "6", "7", also="Dead Souls Nikolai Gogol")
+        for author in ("Игорь Золотусский", "Igor Zolotusskiĭ"):
+            self.bindery.known_books[-1]["author"] = author
+            self.assertEqual([("OL3W", "ebook", "eng")], self.orders("Dead Souls", "Nikolai Gogol"))
+        self.bindery.know("OL6W", "Мёртвые души", "Гоголь, Николай Васильевич", "8", also="Dead Souls Nikolai Gogol")
+        self.assertEqual([("OL3W", "ebook", "eng"), ("OL6W", "ebook", "rus")],
+                         self.orders("Dead Souls", "Nikolai Gogol"))
+
+    def test_other_items(self):
+        """Pass over what is no book of the author with that title, and ask Open Library then."""
+        lily, book = {"en": ["The Lily of the Valley"], "fr": ["Le Lys"]}, self.wiki.items.pop("Q2")
+        by_balzac = {"P50": ["Q9711"], "P407": ["Q150"]}
+        for what, names, claims in (
+                ("another author", lily, {**by_balzac, "P50": ["Q43718"]}), ("no author", lily, {"P407": ["Q150"]}),
+                ("an edition", lily, {**by_balzac, "P31": ["Q3331189"]}),
+                ("a translation", lily, {**by_balzac, "P629": ["Q2"]}),
+                ("a play without a language", lily, {"P50": ["Q9711"], "P1476": [("el", "Το κρίνο")]}),
+                ("a language nobody has listed", lily, {**by_balzac, "P407": ["Q7026"], "P1476": [("ca", "El lliri")]}),
+                ("no title in its language", {"en": ["The Lily of the Valley"]}, by_balzac),
+                ("a longer title", {"en": ["The Lily of the Valley and Other Stories"], "fr": ["Le Lys"]}, by_balzac)):
+            with self.subTest(what=what):
+                self.wiki.know("Q5", names, "novel by Honoré de Balzac", **claims)
+                self.site.calls.clear()
+                self.assertEqual([("OL1W", "ebook", None)], self.orders(*self.LILY))
+                self.assertTrue(self.site.calls)
+        self.wiki.items["Q2"] = book
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+        # What it knows about the book of one author says nothing about that of another.
+        link = self.link()
+        with self.quiet():
+            found = [link.wikidata.original(self.LILY[0], [author]) for author in ("Ann Other", "Honoré de Balzac")]
+        self.assertEqual([None, "Le Lys dans la vallée"], [book and book.title for book in found])
+
+    def test_well_known_name(self):
+        """Find a book among many things of that name by its description, or by the name of its author."""
+        book = self.wiki.items.pop("Q2")
+        for count in (30, 60):
+            for number in range(100, 100 + count):
+                self.wiki.know(f"Q{number}", {"en": ["The Lily of the Valley"]}, "song")
+            self.wiki.items.pop("Q2", None)
+            self.wiki.items["Q2"] = book
+            self.assertEqual([self.LYS], self.orders(*self.LILY))
+
+    def test_english_title_beside_the_original_one(self):
+        """Believe the language of a book that also states its English title."""
+        self.wiki.items["Q2"]["claims"]["P1476"].insert(0, {"rank": "normal", "mainsnak": {"datavalue": {"value": {
+            "language": "en", "text": "The Lily of the Valley"}}}})
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+
+    def test_english_title_that_is_only_an_alias(self):
+        """Tell the two titles apart when the English name of an item is the title of the original."""
+        self.wiki.items["Q2"]["labels"]["en"]["value"] = "Le Lys dans la vallée"
+        self.wiki.items["Q2"]["aliases"]["en"][0]["value"] = "The Lily of the Valley"
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+        self.config["originalOnly"] = []
+        self.assertEqual([("OL1W", "ebook", "eng"), self.LYS], self.orders(*self.LILY))
+        # Nobody knows an English title to look for then, so one order it is.
+        self.assertEqual([("OL2W", "ebook", None)], self.orders("Le lys dans la vallée", "Honoré de Balzac"))
+
+    def test_title_without_its_article(self):
+        """Know the original when Open Library leaves its article out."""
+        self.bindery.known_books = [book for book in self.bindery.known_books if book["foreignBookId"] != "OL2W"]
+        self.bindery.know("OL2W", "Lys dans la vallée", "Honoré de Balzac", "1", "2", also="The Lily of the Valley")
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+        picked = {"providerKey": "openLibrary", "providerId": "OL2W"}
+        for title in (self.LILY[0], "Lys dans la vallée"):
+            self.assertEqual([self.LYS], self.orders(title, "Honoré de Balzac", **picked))
+        self.book("Q1", {"en": ["The Stranger"], "fr": ["L’Étranger"]}, "Albert Camus", "Q150",
+                  ("OL5W", "The Stranger"), ("OL6W", "Étranger", "3"))
+        self.bindery.known_books[-1]["also"] = "The Stranger"
+        self.assertEqual([("OL6W", "ebook", "fre")], self.orders("The Stranger", "Albert Camus"))
+
+    def test_single_volume(self):
+        """Take no volume for the whole original."""
+        self.book("Q140527", {"en": ["The Three Musketeers"], "fr": ["Les Trois Mousquetaires"]}, "Alexandre Dumas",
+                  "Q150", ("OL5W", "The Three Musketeers"), ("OL7W", "Les Trois Mousquetaires", "3"))
+        self.bindery.know("OL6W", "", "Alexandre Dumas", "1", "2", also="The Three Musketeers")
+        for volume in ("(Tome 2)", "(Tome II)", "- Volume Two"):
+            with self.subTest(volume=volume):
+                self.bindery.known_books[-1]["title"] = f"Les Trois Mousquetaires {volume}"
+                self.assertEqual([("OL7W", "ebook", "fre")], self.orders("The Three Musketeers", "Alexandre Dumas"))
+
+    def test_other_form(self):
+        """Order a comic or a short edition of a book as somebody asks for it."""
+        for number, form in enumerate((" (abridged)", ": The Graphic Novel"), 5):
+            self.bindery.know(f"OL{number}W", self.LILY[0] + form, "Honoré de Balzac")
+            self.assertEqual([(f"OL{number}W", "ebook", None)], self.orders(self.LILY[0] + form, "Honoré de Balzac"))
+        self.assertEqual([], self.wiki.calls)
+
+    def test_space_behind_an_apostrophe(self):
+        """Find the French record although Open Library mostly writes its title in another way."""
+        self.bindery.know("OL5W", "Assommoir", "Émile Zola", "1", "2")
+        self.bindery.know("OL6W", "L'assommoir", "Émile Zola")
+        for title, language, *more in (("L' assommoir", "fre"), ("L' assommoir", "fre"), ("L'assommoir", "fre"),
+                                       ("The Assommoir", "eng", "fre"), ("Assommoir", "eng", "fre")):
+            self.site.print("OL5W", title, language, *more)
+        self.assertEqual([("OL6W", "ebook", "fre")], self.orders("The Assommoir", "Émile Zola"))
+
+    def test_records_nearby(self):
+        """Take the author's own record of the original."""
+        del self.bindery.known_books[:2]
+        self.bindery.know("gb:lily", *self.LILY, "1", language="eng")
+        self.bindery.know("OL5W", "Le lys dans la vallée", "Dominique Rincé", "1", also="The Lily of the Valley Balzac")
+        self.assertEqual([("gb:lily", "ebook", "eng")], self.orders(*self.LILY))
+
+    def test_original_in_the_library(self):
+        """Order nothing when the library has the original under the id of another site."""
+        for also in ("", "The Lily of the Valley"):
+            with self.subTest(also=also):
+                self.setUp()
+                self.bindery.know("gb:lys", "Le Lys dans la Vallée", "Honoré de Balzac", language="fre", also=also)
+                self.bindery.known_books[1]["also"] = "The Lily of the Valley"
+                self.bindery.own("Le Lys dans la Vallée", "Honoré de Balzac", "ebook", ids=["gb:lys"])
+                self.bookorbit.ask(*self.LILY)
+                self.look("Bindery has it already")
+                self.assertEqual([], self.handed_in())
+        # A format that is missing is ordered for the book that is there.
+        self.bookorbit.ask(*self.LILY, kind="audiobook")
+        self.look()
+        self.assertEqual([("gb:lys", "audiobook", None)], self.handed_in())
+
+    def test_translation_into_a_third_language(self):
+        """Look for the title that Wikidata names before Open Library's work, which can be a translation."""
+        title, author = "The Emperor of Portugallia", "Selma Lagerlöf"
+        self.book("Q1", {"en": [title], "sv": ["Kejsarn av Portugallien"]}, author, "Q9027", ("OL5W", title),
+                  ("OL6W", "El emperador de Portugalia", "1", "2"), ("OL7W", "Kejsarn av Portugallien", "3"))
+        self.bindery.known_books[-2]["also"] = title
+        for name, language, *more in (("El emperador de Portugalia", "swe"), ("El emperador de Portugalia", "swe"),
+                                      (title, "eng", "swe")):
+            self.site.print("OL6W", name, language, *more)
+        self.bindery.LANGUAGES = (*self.bindery.LANGUAGES, "swe")
+        self.assertEqual([("OL5W", "ebook", "eng"), ("OL7W", "ebook", "swe")], self.orders(title, author))
+
+    def test_no_english_name(self):
+        """Take none of several titles in the language of the book for the English one."""
+        self.book("Q1", {"es": ["Arte nuevo de hacer comedias", "Arte nuevo"]}, "Lope de Vega", "Q1321",
+                  ("OL5W", "Arte nuevo"), ("OL6W", "Arte nuevo de hacer comedias", "1", "2"))
+        self.bindery.known_books[-1]["also"] = "Arte nuevo"
+        self.assertEqual([("OL5W", "ebook", None)], self.orders("Arte nuevo", "Lope de Vega"))
+
+    def test_book_from_england(self):
+        """Leave a book alone that Wikidata calls English, unless Open Library knows better."""
+        self.bindery.know(*DUNE)
+        self.wiki.know("Q7934", {"en": ["Frank Herbert"]})
+        self.wiki.know("Q190192", {"en": ["Dune"], "fr": ["Dune"], "de": ["Der Wüstenplanet"]},
+                       "novel by Frank Herbert", P50=["Q7934"], P407=["Q1860"], P1476=[("en", "Dune")])
+        # A translation that somebody has entered like a book of its own comes after the work.
+        self.wiki.know("Q6", {"en": ["Dune"], "fr": ["Dune (roman)"]}, "novel by Frank Herbert", P50=["Q7934"],
+                       P407=["Q150"])
+        self.assertEqual([("OL893415W", "ebook", None)], self.orders("Dune", "Frank Herbert"))
+        self.assertEqual(3, len(self.wiki.calls))
+        self.wiki.items["Q2"]["claims"]["P407"][0]["mainsnak"]["datavalue"]["value"]["id"] = "Q1860"
+        self.site.works["OL1W"] = []
+        self.site.print("OL1W", "Le lys dans la vallée", "fre")
+        self.site.print("OL1W", "Lily of the Valley", "eng", "fre")
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+
+    def test_wrong_language(self):
+        """Order an English book as it is although Wikidata names the language of a translation."""
+        self.book("Q557867", {"en": ["Fifty Shades of Grey"], "fr": ["Cinquante nuances de Grey"]}, "E. L. James",
+                  "Q150", ("OL5W", "Fifty Shades of Grey"), ("OL6W", "Cinquante nuances de Grey"),
+                  P1476=[("en", "Fifty Shades of Grey")])
+        self.book("Q1230739", {"en": ["The Autobiography of Benjamin Franklin"], "fr": ["Mémoires"]},
+                  "Benjamin Franklin", "Q150", ("OL7W", "The Autobiography of Benjamin Franklin"), ("OL8W", "Mémoires"),
+                  P407=["Q150", "Q7976"], P1476=[("fr", "Mémoires de la vie privée de Benjamin Franklin")])
+        for number, title, author in (("OL5W", "Fifty Shades of Grey", "E. L. James"),
+                                      ("OL7W", "The Autobiography of Benjamin Franklin", "Benjamin Franklin")):
+            with self.subTest(title=title):
+                self.assertEqual([(number, "ebook", None)], self.orders(title, author))
+
+    def test_series(self):
+        """Tell a series from its volumes."""
+        # The other names of the series are the titles of its volumes, and the search names it first.
+        self.book("Q632554", {"en": ["Inkheart series", "Inkheart", "Inkspell"], "de": ["Tintenwelt", "Tintenblut"]},
+                  "Cornelia Funke", "Q188", ("OL5W", "Inkheart"), ("OL6W", "Tintenblut", "1", "2"),
+                  ("OL7W", "Tintenherz", "3"), P31=["Q13593966"])
+        self.wiki.know("Q1458903", {"en": ["Inkheart"], "de": ["Tintenherz"], "fr": ["Cœur d'encre"]},
+                       "novel by Cornelia Funke", P50=["Q9632554"], P407=["Q188"])
+        self.bindery.known_books[-2]["also"] = "Inkheart"
+        self.assertEqual([("OL5W", "ebook", "eng"), ("OL7W", "ebook", "ger")],
+                         self.orders("Inkheart", "Cornelia Funke"))
+        # A work of several volumes can be asked for as a whole.
+        title, original = "In Search of Lost Time", "À la recherche du temps perdu"
+        self.book("Q208094", {"en": [title], "fr": [original]}, "Marcel Proust", "Q150", ("OL12W", title),
+                  ("OL13W", original), P31=["Q1667921"])
+        self.assertEqual([("OL13W", "ebook", "fre")], self.orders(title, "Marcel Proust"))
+        # The name of a series before the title of a volume is no book, although a short story has the same name.
+        by_sapkowski = {"P50": ["Q36879"], "P407": ["Q809"]}
+        self.wiki.know("Q36879", {"en": ["Andrzej Sapkowski"]})
+        witcher = {"en": ["The Witcher"], "pl": ["Wiedźmin"]}
+        self.wiki.know("Q11835640", witcher, "series by Andrzej Sapkowski", **by_sapkowski, P31=["Q277759"])
+        self.wiki.know("Q2569715", witcher, "short story by Andrzej Sapkowski", **by_sapkowski)
+        self.wiki.know("Q2414756", {"en": ["The Last Wish"], "pl": ["Ostatnie życzenie"]}, "book", **by_sapkowski)
+        for number, title in (("OL8W", "The Witcher: The Last Wish"), ("OL9W", "Wiedźmin"), ("OL10W", "The Last Wish"),
+                              ("OL11W", "Ostatnie życzenie")):
+            self.bindery.know(number, title, "Andrzej Sapkowski")
+        self.bindery.LANGUAGES = (*self.bindery.LANGUAGES, "pol")
+        self.assertEqual([("OL8W", "ebook", None)], self.orders("The Witcher: The Last Wish", "Andrzej Sapkowski"))
+        self.bindery.known_books = [book for book in self.bindery.known_books if book["foreignBookId"] != "OL8W"]
+        self.assertEqual([("OL10W", "ebook", "eng"), ("OL11W", "ebook", "pol")],
+                         self.orders("The Witcher: The Last Wish", "Andrzej Sapkowski", seriesName="The Witcher"))
+
+    def test_title_that_begins_like_many_others(self):
+        """Look for the whole title before its first half."""
+        for number in range(100, 160):
+            self.wiki.know(f"Q{number}", {"en": [f"Life {number}"]}, "song")
+        self.book("Q1", {"en": ["Life: A User's Manual"], "fr": ["La Vie mode d'emploi"]}, "Georges Perec", "Q150",
+                  ("OL5W", "Life: A User's Manual"), ("OL6W", "La Vie mode d'emploi"))
+        # Many an item does not mention its author, so the last search does not find it.
+        self.wiki.items["Q1"]["about"] = ""
+        self.assertEqual([("OL6W", "ebook", "fre")], self.orders("Life: A User's Manual", "Georges Perec"))
+
+    def test_title_like_the_name_of_a_series(self):
+        """Find a book whose title only sounds like a series."""
+        self.book("Q1", {"en": ["The Wind-Up Bird Chronicle"], "de": ["Mister Aufziehvogel"]}, "Haruki Murakami",
+                  "Q188", ("OL5W", "The Wind-Up Bird Chronicle"), ("OL6W", "Mister Aufziehvogel"))
+        self.assertEqual([("OL5W", "ebook", "eng"), ("OL6W", "ebook", "ger")],
+                         self.orders("The Wind-Up Bird Chronicle", "Haruki Murakami"))
+
+    def test_volume_number(self):
+        """Ask nothing about a title that names a volume."""
+        self.bindery.know("OL5W", "The Lily of the Valley: Volume 2", "Honoré de Balzac")
+        self.assertEqual([("OL5W", "ebook", None)], self.orders("The Lily of the Valley: Volume 2", "Honoré de Balzac"))
+        self.assertEqual([], self.wiki.calls)
+
+    def test_other_spelling(self):
+        """Ask anew when a title is written in another way."""
+        self.book("Q160710", {"en": ["Perfume"], "de": ["Das Parfum"]}, "Patrick Süskind", "Q188",
+                  ("OL5W", "Perfume: The Story of a Murderer"), ("OL6W", "Das Parfum"))
+        link = self.link()
+        for title, found in (("Perfume The Story of a Murderer", None),
+                             ("Perfume: The Story of a Murderer", "Das Parfum")):
+            with self.quiet():
+                book = link.wikidata.original(title, ["Patrick Süskind"])
+            self.assertEqual(found, book and book.title)
+
+    def test_what_an_item_says(self):
+        """Read language and titles out of items as people fill them in."""
+        for names, claims, expected in (
+                # The language of an older time.
+                ({"en": ["Don Quixote"], "mul": ["Don Quijote"]}, {"P407": ["Q5364419"], "P1476": [
+                    ("es", "Don Quijote de la Mancha")]}, ("spa", "Don Quijote de la Mancha", "Don Quixote")),
+                # Titles of many translations, and a book in two languages.
+                ({"en": ["War and Peace"], "ru": ["Война и мир"]}, {"P407": ["Q7737", "Q150"], "P1476": [
+                    ("de", "Krieg und Frieden"), ("ru", "Война и мир"), ("fr", "Guerre et Paix")]},
+                 ("rus", "Война и мир", "War and Peace")),
+                # A stated title with a slip, and one with a subtitle.
+                ({"en": ["Old Goriot"], "fr": ["Le Père Goriot"]}, {"P407": ["Q150"], "P1476": [
+                    ("fr", "Le Papa Goriot")]}, ("fre", "Le Père Goriot", "Old Goriot")),
+                ({"en": ["The Snowman"]}, {"P407": ["Q25167"], "P1476": [
+                    ("de", "Schneemann"), ("nb", "Snømannen: roman")]}, ("nor", "Snømannen", "The Snowman")),
+                # No title but the names of the item, one of them for several languages, or in one of two scripts.
+                ({"en": ["Red Sorghum"], "zh-hans": ["红高粱家族"]}, {"P407": ["Q727694"]}, ("chi", "红高粱家族", "Red Sorghum")),
+                ({"mul": ["Siddhartha"], "en": []}, {"P407": ["Q188"]}, ("ger", "Siddhartha", "")),
+                ({"en": ["1Q84"], "ja": ["1Q84"]}, {"P407": ["Q5287"], "P1476": [("ja", "1Q84")]}, ("jpn", "1Q84", "")),
+                ({"en": ["Dune"]}, {"P407": ["Q1860"], "P1476": [("en", "Dune")]}, ("eng", "Dune", "")),
+                ({"en": ["The Time of the Doves"]}, {"P407": ["Q7026"], "P1476": [
+                    ("ca", "La plaça del Diamant"), ("es", "La plaza")]}, None)):
+            with self.subTest(names=names):
+                self.wiki.know("Q1", names, **claims)
+                found = job._book_of(self.wiki.items["Q1"], [{}])
+                self.assertEqual(expected, found and found[:3])
+        # The name for several languages comes before the other names in one of them.
+        self.wiki.know("Q1", {"mul": ["Also sprach Zarathustra"], "de": ["", "Zarathustra"]}, P407=["Q188"])
+        del self.wiki.items["Q1"]["labels"]["de"]
+        self.assertEqual("Also sprach Zarathustra", job._book_of(self.wiki.items["Q1"], [{}]).title)
+        lys, people = self.wiki.items["Q2"], [{"en": ["Honoré de Balzac"], "fr": ["Balzac"], "it": ["Onorato"]}]
+        rows = lys["claims"]["P407"]
+        # A statement that is no longer believed, one that is preferred, and one without a value.
+        rows.insert(0, {**rows[0], "mainsnak": {"datavalue": {"value": {"id": "Q188"}}}, "rank": "deprecated"})
+        self.assertEqual({"lys dans la vallee": "fre", "le lys dans la vallee": "fre", "lily of the valley": "eng"},
+                         job._book_of(lys, people).names)
+        self.assertEqual(("Balzac", "Honoré de Balzac"), job._book_of(lys, people).authors)
+        self.assertIsNone(job._book_of(lys, []))
+        rows.append({"rank": "preferred", "mainsnak": {"snaktype": "somevalue"}})
+        self.assertEqual("fre", job._book_of(lys, people).language)
+        rows.append({**rows[1], "mainsnak": {"datavalue": {"value": {"id": "Q652"}}}, "rank": "preferred"})
+        self.assertIsNone(job._book_of(lys, people))
+
+    def test_languages(self):
+        """Give every language the number it has at Wikidata."""
+        self.assertEqual(set(job.LANGUAGES), set(job.ITEMS.values()))
+        self.assertEqual({"en": "Q1860", "fr": "Q150", "de": "Q188", "no": "Q9043", "ja": "Q5287", "ko": "Q9176"},
+                         {code: next(number for number, other in job.ITEMS.items() if other == code)
+                          for code in ("en", "fr", "de", "no", "ja", "ko")})
+
+    def test_slower_pace(self):
+        """Wait as long as the site asks for, and a little when it only says that it is busy."""
+        self.wiki.queued[self.API] = [Reply(429, None, {"Retry-After": "20"}),
+                                      Reply(200, {"error": {"info": "Search is too busy"}})]
+        self.assertEqual([self.LYS], self.orders(*self.LILY))
+        self.assertEqual([20, 10], self.clock.sleeps)
+
+    def test_second_failure_days_later(self):
+        """Give a request its hour again when the site has been silent once, days before."""
+        self.wiki.fixed[self.API] = Reply(503, {})
+        self.bookorbit.ask("Dead Souls", "Nikolai Gogol")
+        link = self.link()
+        with self.quiet():
+            for _ in range(2):
+                link.look()
+                self.clock.sleep(2 * HOUR)
+            before = len(self.handed_in())
+            self.wiki.fixed.clear()
+            self.wiki.queued[self.API] = [Reply(503, {})]
+            self.clock.sleep(72 * HOUR)
+            self.bookorbit.ask(*self.LILY)
+            for _ in range(2):
+                link.look()
+                self.clock.sleep(HOUR / 2)
+        self.assertEqual([self.LYS], self.handed_in()[before:])
+
+    def test_site_that_does_not_answer(self):
+        """Wait for Wikidata for an hour, and go on without it then."""
+        self.site.print("OL1W", "Le lys dans la vallée", "fre")
+        for answer in (Reply(503, {}), Reply(200, {"error": {"info": "Search is too busy"}}),
+                       Reply(429, None, {"Retry-After": "9999"}), Reply(200, [])):
+            for part in ("all", "items"):
+                with self.subTest(answer=answer.body, status=answer.status, part=part):
+                    self.bindery.library.clear()
+                    self.bindery.requests.clear()
+                    self.bookorbit.requests.clear()
+                    self.wiki.fixed.clear()
+                    self.bookorbit.ask(*self.LILY)
+                    link, before, start = self.link(), len(self.handed_in()), self.clock.now
+                    with self.quiet() as out, contextlib.ExitStack() as stack:
+                        if part == "all":
+                            self.wiki.fixed[self.API] = answer
+                        else:
+                            # The search goes on to work.
+                            stack.enter_context(mock.patch.object(self.wiki, "_entities", return_value=answer))
+                        while self.clock.now < start + HOUR:
+                            link.look()
+                            self.assertEqual([], self.handed_in()[before:])
+                            self.clock.sleep(5 * MINUTE)
+                        self.clock.sleep(15 * MINUTE)
+                        link.look()
+                        self.assertIn("request 1 waits: no answer from Wikidata", out.getvalue())
+                        self.assertIn("WARNING request 1: the original may stay unknown: no answer from Wikidata",
+                                      out.getvalue())
+                        self.assertEqual(1, len(self.handed_in()[before:]))
+                        # The next request does not wait for an hour again, and holds nobody up.
+                        now = self.clock.now
+                        self.bookorbit.ask("Dead Souls", "Nikolai Gogol")
+                        link.look()
+                        self.assertEqual((now, 2), (self.clock.now, len(self.handed_in()[before:])))
+                    self.wiki.fixed.clear()
+                    self.bookorbit.ask("The Lily of the Valley", "Balzac")
+                    with self.quiet():
+                        link.look()
+                    self.assertIsNone(link.wikidata.silent)
 
 
 class WayTest(HelperTest):
