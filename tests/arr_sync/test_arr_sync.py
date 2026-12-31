@@ -395,6 +395,75 @@ class KindsTest(Base):
         with self.assertRaises(arr_sync.Fail):
             kind.full("qBittorrent", {"tags": ["musik"]}, raw)
 
+    def test_indexers_are_made_from_a_definition(self):
+        """The site need not answer while it is saved, and what others have added is nobody's business here."""
+        def schema(name, privacy="public"):
+            return {"definitionName": name, "name": name, "enable": False, "priority": 25, "tags": [],
+                    "privacy": privacy, "appProfileId": 0,
+                    "fields": [{"name": "definitionFile", "value": name}, {"name": "limit"}]}
+        site = {**schema("my-site"), "id": 4, "name": "My Site", "enable": True, "appProfileId": 1}
+        want = {"My Site": {"definitionName": "my-site", "enable": True, "fields": {"limit": 3}}}
+        table = {"indexer/schema": [schema("other"), schema("my-site")], "appprofile": [{"id": 1}], "tag": []}
+        for there, method, path, forced in (([], "POST", "indexer", None),
+                                            ([site], "PUT", "indexer/4", {"forceSave": "true"})):
+            app = fake_arr({**table, "indexer": [{**schema("other"), "id": 9}, *there]})
+            text = captured(arr_sync.Indexers(app, "indexer").sync, want, True)[1]
+            (sent, to, body, params), = app.api.writes()
+            self.assertEqual((sent, to, params), (method, path, forced))
+            self.assertEqual((body["name"], body["enable"], body["appProfileId"]), ("My Site", True, 1))
+            self.assertEqual(body["fields"], [{"name": "definitionFile", "value": "my-site"},
+                                              {"name": "limit", "value": 3}])
+            self.assertNotIn("not declared", text)
+        site["fields"] = [{"name": "limit", "value": 3}]
+        app = fake_arr({**table, "indexer": [site]})
+        captured(arr_sync.Indexers(app, "indexer").sync, want, True)
+        self.assertEqual(app.api.writes(), [])
+        table["indexer/schema"] += [schema("twice"), schema("twice"), schema("login", "private")]
+        for name, definition, expected in (("X", "gone", "definitionName: 'gone' is unknown"),
+                                           ("X", "twice", "definitionName: 'twice' is the name of several"),
+                                           ("X", "login", "'login' needs an account"),
+                                           ("My Site", "other", "is made from the definition 'my-site'")):
+            app = fake_arr({**table, "indexer": [site]})
+            with self.assertRaises(arr_sync.Fail) as caught, contextlib.redirect_stdout(io.StringIO()):
+                arr_sync.Indexers(app, "indexer").sync({name: {"definitionName": definition}}, write=True)
+            self.assertIn(expected, caught.exception.message)
+
+    def test_lost_definition_is_a_finding(self):
+        """Prowlarr keeps the indexer, but every search on it fails."""
+        health = [{"source": "UpdateCheck", "message": "new"},
+                  {"source": "IndexerNoDefinitionCheck", "message": "Indexers have no definition and will not work: X"}]
+        report = arr_sync.Report()
+        captured(arr_sync.check_definitions, fake_arr({"health": health}), report)
+        self.assertEqual([finding.text for finding in report.findings],
+                         ["prowlarr: Indexers have no definition and will not work: X"])
+
+    def test_new_indexer_is_kept_when_its_test_fails(self):
+        """Prowlarr refuses it then, unless it is switched off; a change is not tested."""
+        schema = {"definitionName": "s", "name": "s", "enable": False, "privacy": "public", "appProfileId": 1,
+                  "fields": []}
+        for status, answer in ((400, "HTTP 400: no results"), (0, "TimeoutError: no answer")):
+            def post(body, _, status=status, answer=answer):
+                if body["enable"]:
+                    raise arr_sync.HttpError(status, f"prowlarr: POST indexer: {answer}")
+                return {**body, "id": 8, "added": "today"}
+            app = fake_arr({"indexer": [], "indexer/schema": [schema], ("POST", "indexer"): post,
+                            ("POST", "command"): {"id": 1, "status": "completed"}})
+            with mock.patch.object(arr_sync.time, "sleep"):
+                text = captured(arr_sync.Indexers(app, "indexer").sync,
+                                {"S": {"definitionName": "s", "enable": True}}, True)[1]
+            self.assertIn(f"FINDING S is added without a test, because it failed: prowlarr: POST indexer: {answer}",
+                          text)
+            calls = [(method, path, body.get("enable"), params) for method, path, body, params in app.api.writes()]
+            self.assertEqual(calls, [("POST", "indexer", True, None), ("POST", "indexer", False, None),
+                                     ("PUT", "indexer/8", True, {"forceSave": "true"}),
+                                     ("POST", "command", None, None)])
+            self.assertEqual(app.api.writes()[2][2]["added"], "today")
+        app = fake_arr({"indexer": [], "indexer/schema": [schema],
+                        ("POST", "indexer"): arr_sync.HttpError(500, "prowlarr: HTTP 500")})
+        with self.assertRaises(arr_sync.HttpError), contextlib.redirect_stdout(io.StringIO()):
+            arr_sync.Indexers(app, "indexer").sync({"S": {"definitionName": "s", "enable": True}}, True)
+        self.assertEqual(len(app.api.writes()), 1)
+
     def test_plan_refuses_what_apply_would_refuse(self):
         """A missing tag shows up before anything is written."""
         raw = {"id": 1, "name": "Lidarr", "implementation": "Lidarr", "tags": [], "fields": []}
@@ -1030,7 +1099,12 @@ class ChecksTest(Base):
     def test_a_refused_download_that_is_right_is_imported(self):
         """The files go in as Lidarr proposed them, and the edition stays free."""
         commands, calls, findings, text = self.refused(box())
-        self.assertIn("IMPORT Band - The Box: 10 of 14 songs, which Lidarr had refused", text)
+        self.assertIn("IMPORT Band - The Box: 10 of 14 songs, and its bookmark is off, because Lidarr would replace "
+                      "it; Lidarr had refused it", text)
+        self.assertIn(("PUT", "album/monitor", {"albumIds": [7], "monitored": False}, None), calls)
+        _, calls, _, text = self.refused(box(cds=1, songs=4, extra=None))
+        self.assertIn("IMPORT Band - The Box: 4 of 4 songs; Lidarr had refused it", text)
+        self.assertNotIn("album/monitor", [path for _, path, *_ in calls])
         self.assertEqual((findings, self.imported), ([], {"ABC"}))
         command, = commands
         self.assertEqual({key: command[key] for key in ("name", "importMode", "replaceExistingFiles")},
@@ -1197,6 +1271,14 @@ class ChecksTest(Base):
 class SearchTest(Base):
     """Few searches, the useful ones first, none into a blocked indexer."""
 
+    def setUp(self):
+        super().setUp()
+        self.pauses = []
+        for name, stand_in in (("sleep", self.pauses.append), ("monotonic", lambda: sum(self.pauses))):
+            patch = mock.patch.object(arr_sync.time, name, stand_in)
+            patch.start()
+            self.addCleanup(patch.stop)
+
     def test_order(self):
         """New releases, the longest unsearched, lossy albums of the default profile, then what was searched lately."""
         lossy = [file(quality="MP3-320", below_cutoff=True)]
@@ -1208,16 +1290,30 @@ class SearchTest(Base):
                          album(3, "new", released=NOW - 5 * DAY, searched=NOW - DAY),
                          album(4, "not out yet", released=NOW + 5 * DAY), album(5, "no date", released=None),
                          album(6, "unwanted", monitored=False), album(7, "downloading"), album(8, "lossy", lossy),
-                         album(9, "complete", files=1), album(12, "deluxe", lossy * 13)]),
+                         album(9, "complete", files=1), album(12, "deluxe", lossy * 13),
+                         album(16, "incomplete", lossy, tracks=2)]),
             artist("B", [album(10, "exception", lossy)], quality_profile="MP3 allowed"),
             artist("C", [album(11, "switched off")], monitored=False)]
         order = [entry.title for _, entry in arr_sync.search_order(library, NOW, {7}, "Lossless")]
         self.assertEqual(order, ["new", "never searched", "searched long ago", "two weeks ago", "lossy",
                                  "searched lately", "searched yesterday"])
 
+    def test_lossy_albums_have_their_share(self):
+        """A long wish list must not keep them from being replaced."""
+        def order(wishes, *searched):
+            lossy = [album(100 + days, f"mp3 {days}", [file(quality="MP3-320", below_cutoff=True)],
+                           searched=NOW - days * DAY) for days in searched]
+            library = [artist("A", [album(number, str(number)) for number in range(wishes)] + lossy)]
+            return [entry.title for _, entry in arr_sync.search_order(library, NOW, set(), "Lossless")]
+        self.assertEqual(order(9, 3, 8, 5), ["0", "1", "2", "3", "mp3 8", "4", "5", "6", "7", "mp3 5", "8", "mp3 3"])
+        self.assertEqual(order(9, 3), ["0", "1", "2", "3", "mp3 3", "4", "5", "6", "7", "8"])
+        self.assertEqual(order(3, 3, 8), ["0", "1", "2", "mp3 8", "mp3 3"])
+        self.assertEqual(order(6), ["0", "1", "2", "3", "4", "5"])
+
     def search(self, health, statuses=("completed",) * 9, limit=2, check="completed"):
         """Search a library of four wished albums and return (searched ids, text, report)."""
         answers = iter(statuses)
+        self.pauses.clear()
         app = fake_arr({
             "queue": {"records": []}, "health": lambda *_: health.pop(0) if health else [],
             ("POST", "command"): lambda body, _: {"id": 1, "status": check if body["name"] == "CheckHealth"
@@ -1229,19 +1325,26 @@ class SearchTest(Base):
         return searched, text, report
 
     def test_limit(self):
-        """One album per command, never more than allowed."""
+        """One album per command, never more than allowed, and a pause between two."""
         self.assertEqual(self.search([])[0], [[1], [2]])
+        self.assertEqual(self.pauses, [arr_sync.SEARCH_PAUSE])
 
     def test_blocked_indexer(self):
-        """A short failure ends the step without a finding, one of several hours leaves the turn to the others."""
+        """A run waits for it some minutes in all, then goes on with the others, as with one of several hours."""
         short = [{"source": "IndexerStatusCheck", "message": "Indexers unavailable due to failures: X"}]
-        searched, text, report = self.search([[], short])
-        self.assertEqual((searched, report.findings), ([[1]], []))
-        self.assertIn("NOTE search stopped: Indexers unavailable", text)
+        searched, text, report = self.search([[], short, short])
+        self.assertEqual((searched, report.findings), ([[1], [2]], []))
+        self.assertEqual(self.pauses, [arr_sync.SEARCH_PAUSE] + [arr_sync.SEARCH_WAIT] * 2)
+        self.assertEqual(text.count("NOTE search waits: Indexers unavailable due to failures: X"), 1)
+        self.assertNotIn("stopped", text)
+        searched, text, report = self.search([[]] + [short] * 99, limit=4)
+        self.assertEqual((searched, report.findings), ([[1], [2], [3], [4]], []))
+        self.assertEqual(text.count("NOTE search goes on: Indexers unavailable due to failures: X"), 1)
+        self.assertEqual(sum(self.pauses), 3 * arr_sync.SEARCH_PAUSE + arr_sync.SEARCH_PATIENCE)
         long = [{"source": "IndexerLongTermStatusCheck", "message": "unavailable for more than 6 hours: X"}]
         self.assertEqual(self.search([long, long])[0], [[1], [2]])
         both = [short[0], {"source": "DownloadClientStatusCheck", "message": "all clients are unavailable"}]
-        self.assertIn("search stopped: all clients", self.search([both])[2].findings[0].text)
+        self.assertIn("search stopped: all clients", self.search([both] * 99)[2].findings[0].text)
 
     def test_warning_about_the_search_by_hand_is_no_reason_to_stop(self):
         """Lidarr reports it under the same name as the lack of automatic indexers."""
@@ -1252,7 +1355,7 @@ class SearchTest(Base):
     def test_no_indexer_left_ends_the_step(self):
         """A search without any indexer would only move the album to the end of the line."""
         empty = [{"source": "IndexerSearchCheck", "message": "All search-capable indexers are temporarily unavailable"}]
-        searched, _, report = self.search([[], empty], limit=4)
+        searched, _, report = self.search([[]] + [empty] * 99, limit=4)
         self.assertEqual(searched, [[1]])
         self.assertIn("search stopped: All search-capable indexers", report.findings[0].text)
 

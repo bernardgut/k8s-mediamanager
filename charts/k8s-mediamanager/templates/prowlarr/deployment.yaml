@@ -39,12 +39,31 @@
   (dict "name" "byparr-tmp" "emptyDir" (dict "sizeLimit" "1Gi"))
 }}
 {{- end }}
+{{- $values := .Values.prowlarr }}
+{{- $extraInitContainers := list }}
+{{- with include "k8s-mediamanager.prowlarr.definitionsName" . }}
+{{- /* A mount point that the container runtime has to create belongs to root, and Prowlarr writes its own definitions
+       beside this one. */}}
+{{- $extraInitContainers = list (dict
+  "name" "definitions-folder"
+  "image" (printf "%s:%s" $.Values.global.initImage.repository $.Values.global.initImage.tag)
+  "imagePullPolicy" $.Values.global.initImage.pullPolicy
+  "command" (list "mkdir" "-p" "/config/Definitions/Custom")
+  "volumeMounts" (list (dict "name" "config" "mountPath" "/config"))
+  "securityContext" (include "k8s-mediamanager.containerSecurityContext" $ | fromYaml)
+  "resources" (dict "requests" (dict "cpu" "10m" "memory" "16Mi") "limits" (dict "cpu" "100m" "memory" "64Mi"))
+) }}
+{{- $extraVolumes = append $extraVolumes (dict "name" "definitions" "configMap" (dict "name" .)) }}
+{{- $mounts := append ($values.extraVolumeMounts | default list) (dict "name" "definitions" "mountPath" "/config/Definitions/Custom" "readOnly" true) }}
+{{- $values = merge (dict "extraVolumeMounts" $mounts) $values }}
+{{- end }}
 {{- $metricsExtraEnv := list (dict "name" "PROWLARR__BACKFILL" "value" "true") }}
 {{- include "k8s-mediamanager.arr.deployment" (dict
   "context" .
   "component" "prowlarr"
-  "values" .Values.prowlarr
+  "values" $values
   "extraContainers" $flaresolverrContainers
+  "extraInitContainers" $extraInitContainers
   "extraVolumes" $extraVolumes
   "metricsExtraEnv" $metricsExtraEnv
 ) }}

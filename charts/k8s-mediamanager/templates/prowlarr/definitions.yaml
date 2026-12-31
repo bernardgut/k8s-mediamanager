@@ -1,0 +1,12 @@
+{{- with include "k8s-mediamanager.prowlarr.definitionsName" . }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ . }}
+  labels:
+    {{- include "k8s-mediamanager.labels" (dict "context" $ "component" "prowlarr") | nindent 4 }}
+data:
+  {{- range $name, $text := $.Values.prowlarr.definitions }}
+  {{ $name }}.yml: {{ $text | toJson }}
+  {{- end }}
+{{- end }}

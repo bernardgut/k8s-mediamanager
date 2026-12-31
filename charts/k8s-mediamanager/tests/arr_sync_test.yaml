@@ -40,19 +40,19 @@ tests:
       - equal: {path: spec.jobTemplate.spec.backoffLimit, value: 0}
       - equal: {path: spec.jobTemplate.spec.template.spec.automountServiceAccountToken, value: false}
       - equal: {path: spec.jobTemplate.spec.template.metadata.labels, value: {app: arr-sync}}
-      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 2880}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 3885}
   - it: gives more searches more time
     template: templates/arr-sync/cronjob.yaml
     set:
       arrSync.search.albumsPerRun: 20
     asserts:
-      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 6000}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 7200}
   - it: imports refused downloads only when told, and gives them time
     template: templates/arr-sync/cronjob.yaml
     set:
       arrSync.importRefused: true
     asserts:
-      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 5580}
+      - equal: {path: spec.jobTemplate.spec.activeDeadlineSeconds, value: 6585}
   - it: runs on Lidarr's node, whose claim it shares
     template: templates/arr-sync/cronjob.yaml
     asserts:

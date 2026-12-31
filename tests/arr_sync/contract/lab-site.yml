@@ -1,0 +1,53 @@
+# Definition of the lab's fake indexer as a site of its own, to test prowlarr.definitions and Prowlarr's indexers as code.
+id: lab-site
+name: Lab Site
+description: The fake indexer of the lab
+language: en-US
+type: public
+encoding: UTF-8
+links:
+  - http://indexer:9117/
+  - http://nobody:9117/
+caps:
+  categorymappings:
+    - {id: 1, cat: Audio/Lossless, desc: Lossless}
+  modes:
+    search: [q]
+    music-search: [q]
+settings:
+  - name: sort
+    type: select
+    label: Sort
+    default: seeders
+    options:
+      seeders: seeders
+      size: size
+search:
+  paths:
+    - path: search.json
+      response:
+        type: json
+  inputs:
+    q: "{{ .Keywords }}"
+  rows:
+    selector: hits
+  fields:
+    category:
+      text: 1
+    title:
+      selector: title
+    details:
+      selector: link
+    download:
+      selector: link
+    size:
+      selector: size
+    seeders:
+      selector: seeders
+    leechers:
+      text: 10
+    date:
+      text: "2026-01-01"
+      filters:
+        - name: dateparse
+          args: "yyyy-MM-dd"

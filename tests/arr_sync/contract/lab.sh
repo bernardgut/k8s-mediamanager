@@ -82,6 +82,9 @@ CONF
     --env-file "$SECRETS/lidarr.env" -p 127.0.0.1:18686:8686 -v "$LAB-lidarr:/config:nocopy" \
     --mount "$(sub downloads /downloads-music)" --mount "$(sub media/music /music)" \
     --mount "$(sub recycle/music /recycle)" -v "$LAB-originals:/originals:ro" "$LIDARR_IMAGE" >/dev/null
+  # As prowlarr.definitions does it in the cluster.
+  docker run --rm -i --user 1000:1000 -v "$LAB-prowlarr:/p" "$PYTHON_IMAGE" sh -c '
+    mkdir -p /p/Definitions/Custom && cat >/p/Definitions/Custom/lab-site.yml' <"$(dirname "${BASH_SOURCE[0]}")/lab-site.yml"
   docker run -d --name "$LAB-prowlarr" --network-alias prowlarr "${HARDENED[@]}" --memory 768m --cpus 1 \
     --env-file "$SECRETS/prowlarr.env" -p 127.0.0.1:19696:9696 -v "$LAB-prowlarr:/config:nocopy" "$PROWLARR_IMAGE" >/dev/null
   docker run -d --name "$LAB-qbittorrent" --network-alias qbittorrent "${HARDENED[@]}" --memory 512m --cpus 1 \

@@ -38,6 +38,7 @@ LAS, LAS_ALBUM = "ff3e88b3-7354-4f30-967c-1a61ebc8c642", "The La’s"
 ACDC, ACDC_ALBUM = "66c662b6-6e2f-4930-8610-912e24c63ed1", "Flick of the Switch"
 # Loaded with names that Lidarr refuses: the first with the right songs, the second with others.
 RIGHT, OTHER = "Powerage", "Let There Be Rock"
+ONLY_MP3 = "Highway to Hell"
 # Ids that MusicBrainz has merged into those of the artist and of the live album.
 OLD_BUCKLEY, OLD_LIVE_ALBUM = "895ac4f8-d9e5-4a15-8861-e0bd4a9c1507", "174715da-3634-4a02-b6fd-367a7098dcf7"
 
@@ -570,7 +571,7 @@ class Contract(unittest.TestCase):
         self.assertIn(f"refused download of AC/DC - {OTHER} stays out: {count[OTHER]} of {count[OTHER]} songs differ "
                       "in length, by up to 6 s", text)
         text = self.settled("apply", desired=self.changed(accept=accept, importRefused=True))
-        self.assertIn(f"IMPORT AC/DC - {RIGHT}: {count[RIGHT]} of {count[RIGHT]} songs, which Lidarr had refused", text)
+        self.assertIn(f"IMPORT AC/DC - {RIGHT}: {count[RIGHT]} of {count[RIGHT]} songs; Lidarr had refused it", text)
         files = {title: api.get("trackfile", albumId=album["id"]) for title, album in albums.items()}
         self.assertEqual({title: len(rows) for title, rows in files.items()}, {RIGHT: count[RIGHT], OTHER: 0})
         self.assertTrue(all(row["path"].startswith(f"/music/AC+DC/{RIGHT} (") for row in files[RIGHT]))
@@ -589,7 +590,62 @@ class Contract(unittest.TestCase):
         self.assertEqual(len([track for track in self.plex.tracks(self.plex.section()["key"])
                               if f"/{RIGHT} (" in track.path and not track.deleted]), count[RIGHT])
 
-    def test_14_exporter_reads_this_version(self):
+    def test_14_mp3_is_the_second_choice(self):
+        """With MP3 below lossless in the profile it is taken when nothing else is there, and replaced later."""
+        api = self.lidarr.api
+        artist = next(item for item in api.get("artist") if item["foreignArtistId"] == ACDC)
+        album = self.album(artist["id"], ONLY_MP3)
+        # The only wish, so that the one search of a run is for it.
+        others = [item["id"] for item in api.get("album") if item["monitored"]]
+        api.call("PUT", "album/monitor", {"albumIds": others, "monitored": False})
+        api.call("PUT", "album/monitor", {"albumIds": [album["id"]], "monitored": True})
+        profiles = json.loads(json.dumps(self.desired["lidarr"]["qualityprofile"]))
+        profiles["Lossless"]["allowed"].insert(0, {"MP3": ["AAC-320", "MP3-320", "MP3-VBR-V0"]})
+        desired = self.changed(accept=[{"artist": "The La’s", "reason": "test"}], lidarr__qualityprofile=profiles,
+                               search={"enabled": True, "albumsPerRun": 1})
+        for suffix, mark, quality in (("mp3", "MP3 320", "MP3-320"), ("flac", "FLAC", "FLAC")):
+            name = f"ACDC - {ONLY_MP3} ({album['releaseDate'][:4]}) [{mark}]"
+            count = self.tones(artist, album, name, suffix)
+            self.upload(name, "indexer", "albums")
+            # Settled first, because a repeated run would search again for what is already there.
+            self.settled("plan", desired=desired)
+            text = self.sync("apply", desired=desired)
+            self.assertRegex(text, rf"SEARCH AC/DC - {ONLY_MP3}: .*\b1 reports downloaded")
+            for _ in range(60):
+                self.lidarr.run_command("RefreshMonitoredDownloads", 30)
+                files = [file["quality"]["quality"]["name"] for file in api.get("trackfile", albumId=album["id"])]
+                if files == [quality] * count:
+                    break
+                time.sleep(1)
+            self.assertEqual(files, [quality] * count, api.get("queue", page=1, pageSize=10)["records"])
+        self.settled("apply", desired=self.changed(accept=[{"artist": "The La’s", "reason": "test"}]))
+
+    def test_15_own_definition_reaches_lidarr(self):
+        """arr-sync has made Prowlarr's indexer from the text file, and Prowlarr has handed it to Lidarr."""
+        site, = [item for item in self.prowlarr.api.get("indexer") if item["name"] == "Lab Site"]
+        self.assertEqual((site["definitionName"], site["enable"], site["priority"]), ("lab-site", True, 30))
+        fields = {field["name"]: field.get("value") for field in site["fields"]}
+        self.assertEqual(fields["torrentBaseSettings.appMinimumSeeders"], 2)
+        found = self.prowlarr.api.get("search", query="any", type="search", indexerIds=site["id"])
+        self.assertIn("The La's - The La's (1990) [FLAC]", {row["title"] for row in found})
+        self.assertTrue(all(row["size"] > 0 and row["seeders"] == 50 for row in found))
+        there, = [item for item in self.lidarr.api.get("indexer") if item["name"] == "Lab Site (Prowlarr)"]
+        self.assertTrue(there["enableAutomaticSearch"])
+        # A site that does not answer right now.
+        dead = {"definitionName": "lab-site", "enable": True, "fields": {"baseUrl": "http://nobody:9117/"}}
+        declared = {**self.desired["prowlarr"]["indexer"], "Dead Site": dead}
+        accept = [{"artist": "The La’s", "reason": "test"}]
+        text = self.settled("apply", desired=self.changed(accept=accept, prowlarr__indexer=declared),
+                            expect=arr_sync.EXIT_FINDINGS)
+        self.assertIn("FINDING Dead Site is added without a test, because it failed", text)
+        made = next(item for item in self.prowlarr.api.get("indexer") if item["name"] == "Dead Site")
+        self.assertTrue(made["enable"])
+        text = self.sync("plan", desired=self.changed(accept=accept, prowlarr__indexer=declared))
+        self.assertIn("plan: 0 settings differ", text)
+        self.settled("apply", desired=self.changed(accept=accept, prowlarr__absent={"indexer": ["Dead Site"]}))
+        self.assertNotIn("Dead Site", [item["name"] for item in self.prowlarr.api.get("indexer")])
+
+    def test_16_exporter_reads_this_version(self):
         """The metrics sidecar understands this Lidarr and gets its key from the environment."""
         with tempfile.NamedTemporaryFile("w", dir=SECRETS, suffix=".env") as env:
             env.write(f"APIKEY={(SECRETS / 'my-lidarr/api_key').read_text()}\n"

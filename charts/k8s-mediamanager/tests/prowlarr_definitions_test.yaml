@@ -1,0 +1,85 @@
+suite: Prowlarr's own indexer definitions
+templates:
+  - templates/prowlarr/definitions.yaml
+  - templates/prowlarr/deployment.yaml
+release:
+  name: kmm
+set:
+  prowlarr.apiKey: fake-prowlarr-key
+  prowlarr.definitions:
+    my-site: |
+      id: my-site
+      name: My Site
+      # A comment stays.
+      links: [https://example.com/]
+      caps: {modes: {search: [q]}}
+      search:
+        fields: {title: {selector: "{{ .Result.name }}"}}
+tests:
+  - it: renders nothing without definitions
+    set:
+      prowlarr.definitions: null
+    asserts:
+      - hasDocuments: {count: 0}
+        template: templates/prowlarr/definitions.yaml
+      - notContains: {path: spec.template.spec.volumes, content: {name: definitions}, any: true}
+        template: templates/prowlarr/deployment.yaml
+      - notContains: {path: spec.template.spec.initContainers, content: {name: definitions-folder}, any: true}
+        template: templates/prowlarr/deployment.yaml
+  - it: keeps the text of a definition as it is
+    template: templates/prowlarr/definitions.yaml
+    asserts:
+      - equal:
+          path: data["my-site.yml"]
+          value: |
+            id: my-site
+            name: My Site
+            # A comment stays.
+            links: [https://example.com/]
+            caps: {modes: {search: [q]}}
+            search:
+              fields: {title: {selector: "{{ .Result.name }}"}}
+      - matchRegex: {path: metadata.name, pattern: "^kmm-k8s-mediamanager-prowlarr-definitions-[0-9a-f]{8}$"}
+  - it: mounts them read-only into a folder that belongs to Prowlarr
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.extraVolumes: [{name: own, emptyDir: {}}]
+      prowlarr.extraVolumeMounts: [{name: own, mountPath: /own}]
+    asserts:
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: definitions, mountPath: /config/Definitions/Custom, readOnly: true}
+      - contains:
+          path: spec.template.spec.containers[0].volumeMounts
+          content: {name: own, mountPath: /own}
+      - matchRegex:
+          path: spec.template.spec.volumes[?(@.name == "definitions")].configMap.name
+          pattern: "^kmm-k8s-mediamanager-prowlarr-definitions-[0-9a-f]{8}$"
+      - contains:
+          path: spec.template.spec.initContainers
+          content: {name: definitions-folder, command: [mkdir, -p, /config/Definitions/Custom]}
+          any: true
+  - it: refuses a definition that is no text, because Helm would sort its fields
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.definitions: {my-site: {id: my-site}}
+    asserts:
+      - failedTemplate: {errorPattern: "prowlarr.definitions.my-site must be text"}
+  - it: refuses a name that is no plain file name
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.definitions: {"../x": "id: x"}
+    asserts:
+      - failedTemplate: {errorPattern: "must be lower case letters, digits and dashes"}
+  - it: refuses a definition without its main parts
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.definitions: {my-site: "id: my-site\nname: My Site\nlinks:\ncaps: {a: 1}\nsearch: {a: 1}"}
+    asserts:
+      - failedTemplate: {errorPattern: "prowlarr.definitions.my-site has no links"}
+  - it: refuses a definition that is no YAML
+    template: templates/prowlarr/deployment.yaml
+    set:
+      prowlarr.definitions: {my-site: "id: my-site\n  name: x"}
+    asserts:
+      - failedTemplate: {errorPattern: "my-site has no id, or is no valid YAML: error converting"}

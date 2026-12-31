@@ -40,8 +40,8 @@
         "upgradeAllowed": true, "minFormatScore": -100, "cutoffFormatScore": 0, "formatItems": {"Vinyl": -100}
       },
       "MP3 allowed (exception)": {
-        "allowed": [{"Any": ["MP3-320", "MP3-VBR-V0", "AAC-320", "ALAC", "FLAC", "ALAC 24bit", "FLAC 24bit"]}],
-        "cutoff": "Any", "upgradeAllowed": false, "minFormatScore": -100, "cutoffFormatScore": 0,
+        "allowed": [{"MP3": ["MP3-VBR-V0", "AAC-320", "MP3-320"]}, {"Lossless": ["ALAC", "FLAC", "ALAC 24bit", "FLAC 24bit"]}],
+        "cutoff": "Lossless", "upgradeAllowed": false, "minFormatScore": -100, "cutoffFormatScore": 0,
         "formatItems": {"Vinyl": -100}
       }
     },
@@ -85,6 +85,12 @@
         "fields": {"prowlarrUrl": "http://prowlarr:9696/prowlarr", "baseUrl": "http://lidarr:8686/lidarr",
                    "apiKey": {"$file": "/arr-secrets/my-lidarr/api_key"}, "syncCategories": [3000, 3010, 3040],
                    "syncRejectBlocklistedTorrentHashesWhileGrabbing": true}
+      }
+    },
+    "indexer": {
+      "Lab Site": {
+        "definitionName": "lab-site", "enable": true, "priority": 30, "tags": ["music"],
+        "fields": {"torrentBaseSettings.appMinimumSeeders": 2, "sort": 1}
       }
     }
   },

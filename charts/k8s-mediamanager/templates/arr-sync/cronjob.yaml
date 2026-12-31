@@ -19,8 +19,9 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 0
-      # Each search may take four minutes, and imports 45 (LAST_REFUSED and twice IMPORT_TIMEOUT in arr_sync.py).
-      activeDeadlineSeconds: {{ add 1200 (mul 240 (int $v.search.albumsPerRun)) (ternary 2700 0 (eq (toString $v.importRefused) "true")) }}
+      # Limits in arr_sync.py: each search may take four minutes, with a pause before it (SEARCH_TIMEOUT, SEARCH_PAUSE), waiting
+      # for indexers a quarter of an hour in all (SEARCH_PATIENCE), imports 45 minutes (LAST_REFUSED, twice IMPORT_TIMEOUT).
+      activeDeadlineSeconds: {{ add 2100 (mul 255 (int $v.search.albumsPerRun)) (ternary 2700 0 (eq (toString $v.importRefused) "true")) }}
       # A failed Job keeps its alert until shortly before the next run.
       ttlSecondsAfterFinished: 72000
       template:

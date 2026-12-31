@@ -46,6 +46,7 @@ NEW_RELEASE = datetime.timedelta(days=30)
 LONG_MISSING = datetime.timedelta(days=30)
 # Wished albums that no indexer has must not keep the lossy ones from being searched.
 SEARCH_AGAIN = datetime.timedelta(days=14)
+LOSSY_TURN = 5
 WISH_COPIES = 90
 # How far back a run still names wishes that were lost earlier and never came back.
 LOST_WINDOW = datetime.timedelta(days=14)
@@ -53,6 +54,12 @@ LOST_WINDOW = datetime.timedelta(days=14)
 RETRY_PAUSE = 5
 READY_TIMEOUT = 120
 SEARCH_TIMEOUT = 240
+# Public trackers refuse after a few quick searches.
+SEARCH_PAUSE = 15
+# Lidarr leaves an indexer alone for a minute after its first failure, and for five after the second. A run waits for
+# that, but only so long in all.
+SEARCH_WAIT = 75
+SEARCH_PATIENCE = 12 * SEARCH_WAIT
 REFRESH_TIMEOUT = 3600
 PLEX_SCAN_TIMEOUT = 600
 # For reading every file of a refused download, and again for copying it. The Job's deadline covers a last one that
@@ -64,9 +71,9 @@ LAST_REFUSED = 900
 PROBE_ARTISTS = ("b10bbbfc-cf9e-42e0-be17-e2c3e1d2600d", "a74b1b7f-71a5-4011-9441-d0b5e4122711",
                  "1f9df192-a621-4f54-8850-2c5373b7eac9", "24f1766e-9635-4d58-a4d4-9413f9f98a4c")
 
-# Health items that end the search step, and whether that is a finding. Lidarr marks an album as searched as soon as one
-# indexer was asked, so a short failure of another one would cost the album its turn. An indexer that stays blocked
-# (IndexerLongTermStatusCheck) must not stop the others for good.
+# Health items that hold up the searches, and whether they end them when they stay. Lidarr marks an album as searched as
+# soon as one indexer was asked, so a short failure of another one would cost the album its turn. One that stays blocked
+# must not stop the others.
 SEARCH_BLOCKERS = {"IndexerStatusCheck": False, "IndexerSearchCheck": True, "DownloadClientCheck": True,
                    "DownloadClientStatusCheck": True}
 IMPORT_STATES = ("importPending", "importBlocked", "importFailed")
@@ -119,9 +126,9 @@ class HttpError(Fail):
 
 
 def remember_secret(value):
-    """Register a value that `log` must mask."""
+    """Register a value that `log` must mask, also as it stands in an address."""
     if isinstance(value, str) and len(value) >= 4:
-        _SECRETS.add(value)
+        _SECRETS.update((value, urllib.parse.quote(value, safe=""), urllib.parse.quote_plus(value)))
 
 
 def redact(text):
@@ -268,7 +275,7 @@ OPTIONAL_KEYS = {
     "": {"accept", "search", "importRefused", "lidarr", "prowlarr", "plex"},
     "lidarr": {"login", "config", "qualitydefinition", "customformat", "qualityprofile", "metadataprofile",
                "releaseprofile", "downloadclient", "notification", "importlist", "absent"},
-    "prowlarr": {"applications", "absent"},
+    "prowlarr": {"applications", "indexer", "absent"},
     "plex": set(),
     "plex.section": set(),
 }
@@ -517,6 +524,10 @@ class Kind:
     update_only = False
     # False when `full` needs objects that a plan does not create.
     full_in_plan = True
+    # False when others keep objects of this kind too, so an undeclared one is nothing to name.
+    name_others = True
+    # Added to the address of every change of an object that is there.
+    params = None
 
     def __init__(self, app, path):
         self.app = app
@@ -537,6 +548,10 @@ class Kind:
     def template(self, name, want):
         """Return the API object a new one starts from."""
         raise Fail(EXIT_INVALID, f"{self.app.name}.{self.path}.{name}: the app has no such object")
+
+    def create(self, body):
+        """Add an object."""
+        self.app.api.call("POST", self.path, body)
 
     def sync(self, declared, write):
         """Compare the declared objects with the app's and write the differences.
@@ -563,10 +578,10 @@ class Kind:
             # A declared secret is sent every time, so that a rotated value arrives. Saving it tests the connection.
             if write and (rows or has_secret(want)):
                 if raw is None:
-                    self.app.api.call("POST", self.path, body)
+                    self.create(body)
                 else:
-                    self.app.api.call("PUT", f"{self.path}/{raw['id']}", body)
-        if not self.update_only:
+                    self.app.api.call("PUT", f"{self.path}/{raw['id']}", body, params=self.params)
+        if self.name_others and not self.update_only:
             for name in sorted(set(objects) - set(declared) - set(self.app.absent(self.path))):
                 self.app.report.note(f"{self.app.name}.{self.path}.{name} exists but is not declared")
 
@@ -730,6 +745,59 @@ class Providers(Kind):
                                  f"{want.get('implementation')!r} is unknown")
 
 
+class Indexers(Providers):
+    """Prowlarr's indexers for public sites, each made from the definition it names."""
+
+    name_others = False
+    # Without the test, because a site that does not answer right now must not cost the settings.
+    params = {"forceSave": "true"}
+
+    def sync(self, declared, write):
+        """Compare the indexers; none can change its definition."""
+        for raw in self.app.api.get(self.path):
+            want = declared.get(raw["name"])
+            if want and want.get("definitionName") != raw["definitionName"]:
+                raise Fail(EXIT_INVALID, f"{self.app.name}.indexer.{raw['name']} is made from the definition "
+                                         f"{raw['definitionName']!r}; declare it under absent once, then anew")
+        super().sync(declared, write)
+
+    def create(self, body):
+        """Add an indexer even if its test fails, which Prowlarr leaves out only for one that is switched off."""
+        try:
+            super().create(body)
+        except HttpError as exc:
+            # 0 stands for a site that keeps Prowlarr waiting.
+            if exc.status not in (0, 400) or not body.get("enable"):
+                raise
+            made = self.app.api.call("POST", self.path, {**body, "enable": False})
+            self.app.report.finding(f"{body['name']} is added without a test, because it failed: {exc.message}")
+            # Prowlarr is still handing the new one to the apps, and would do it twice.
+            time.sleep(RETRY_PAUSE)
+            self.app.api.call("PUT", f"{self.path}/{made['id']}", {**made, "enable": True}, params=self.params)
+            self.app.run_command("ApplicationIndexerSync", SEARCH_TIMEOUT)
+
+    def full(self, name, want, raw):
+        """Return the indexer, with the first app profile unless another one is declared."""
+        body = super().full(name, want, raw)
+        return {**body, "appProfileId": body.get("appProfileId") or self.app.api.get("appprofile")[0]["id"]}
+
+    def short(self, raw):
+        """Return the indexer in the short form of all providers."""
+        if raw["privacy"] != "public":
+            # Its login would have to be here, and Prowlarr shows such settings in the clear.
+            raise Fail(EXIT_INVALID, f"{raw['definitionName']!r} needs an account; add it in Prowlarr's page")
+        return super().short(raw)
+
+    def template(self, name, want):
+        """Start from the definition."""
+        source = want.get("definitionName")
+        found = [raw for raw in self.app.api.get("indexer/schema") if raw["definitionName"] == source]
+        if len(found) != 1:
+            raise Fail(EXIT_INVALID, f"{self.app.name}.indexer.{name}.definitionName: {source!r} is "
+                                     f"{'the name of several' if found else 'unknown'}")
+        return found[0]
+
+
 class RootFolders(Kind):
     """Root folders by path, with their default profiles by name."""
 
@@ -765,7 +833,7 @@ class Arr:
     kinds = {
         "qualitydefinition": QualityDefinitions, "customformat": CustomFormats, "qualityprofile": QualityProfiles,
         "metadataprofile": MetadataProfiles, "downloadclient": Providers, "notification": Providers,
-        "importlist": Providers, "applications": Providers, "rootfolder": RootFolders,
+        "importlist": Providers, "applications": Providers, "indexer": Indexers, "rootfolder": RootFolders,
     }
 
     def __init__(self, name, desired, report):
@@ -1428,9 +1496,10 @@ def replaceable(artist, album, default_profile):
     """Tell whether the search may look for a better copy of an album with lossy files.
 
     That needs an artist on the default profile, and no more files than the usual edition has tracks: Lidarr would
-    download that edition and then refuse to import it.
+    download that edition and then refuse to import it. While songs are missing it takes any copy, not only a better
+    one, and first deletes the files that are there.
     """
-    return (artist.quality_profile == default_profile and len(album.files) <= album.usual_tracks
+    return (artist.quality_profile == default_profile and album.tracks <= len(album.files) <= album.usual_tracks
             and any(file.below_cutoff for file in album.files))
 
 
@@ -1612,6 +1681,13 @@ def check_stuck(lidarr, now, report, imported=()):
             report.finding(f"download {item['title']!r} was added by hand and waits for its import")
 
 
+def check_definitions(prowlarr, report):
+    """Report indexers whose definition is gone or cannot be read: Prowlarr keeps them, and every search fails."""
+    for item in prowlarr.api.get("health"):
+        if item["source"] == "IndexerNoDefinitionCheck":
+            report.finding(f"prowlarr: {item['message']}")
+
+
 def check_indexers(lidarr, report):
     """Report indexers that are blocked for more than six hours."""
     for item in lidarr.api.get("health"):
@@ -1647,7 +1723,8 @@ def search_order(artists, now, busy, default_profile):
     """Return the albums to search, the most useful first.
 
     Wished albums without a file come first: new releases, then those not searched for SEARCH_AGAIN. Lossy albums
-    follow, then the rest. Within each group the longest unsearched comes first.
+    follow, then the rest. Within each group the longest unsearched comes first. Every LOSSY_TURN-th place is for a
+    lossy album, which would never get its turn behind a long wish list.
     """
     never = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
     rows = []
@@ -1663,25 +1740,74 @@ def search_order(artists, now, busy, default_profile):
             elif replaceable(artist, album, default_profile):
                 rows.append((2, searched, artist, album))
     rows.sort(key=lambda row: row[:2])
+    lossy = [row for row in rows if row[0] == 2]
+    for place in range(LOSSY_TURN - 1, len(rows), LOSSY_TURN):
+        if not lossy or rows[place][0] == 2:
+            break
+        rows.remove(lossy[0])
+        rows.insert(place, lossy.pop(0))
     return [row[2:] for row in rows]
 
 
+class SearchGate:
+    """Holds the searches up while Lidarr lacks an indexer or the download client."""
+
+    def __init__(self, lidarr, report):
+        self.lidarr = lidarr
+        self.report = report
+        self.patience = SEARCH_PATIENCE
+        self.said = set()
+
+    def say(self, text):
+        """Note something once in a run."""
+        if text not in self.said:
+            self.said.add(text)
+            self.report.note(text)
+
+    def check_health(self):
+        """Let Lidarr look at its health again."""
+        try:
+            self.lidarr.run_command("CheckHealth", SEARCH_TIMEOUT)
+        except Fail as exc:
+            # One check that fails, for example the one for updates, must not cost the searches.
+            self.report.note(f"{exc.message}; the last known health decides")
+
+    def opens(self):
+        """Wait until nothing is in the way, as long as the patience of the run lasts.
+
+        Returns:
+            False when there is no indexer or no download client at all.
+        """
+        while True:
+            # The same source also warns when only the search by hand has no indexer; its help link tells them apart.
+            trouble = [item for item in self.lidarr.api.get("health") if item["source"] in SEARCH_BLOCKERS
+                       and "interactive-search" not in (item.get("wikiUrl") or "")]
+            if not trouble:
+                return True
+            if self.patience <= 0:
+                serious = [item for item in trouble if SEARCH_BLOCKERS[item["source"]]]
+                if serious:
+                    self.report.finding(f"search stopped: {serious[0]['message']}")
+                else:
+                    self.say(f"search goes on: {trouble[0]['message']}")
+                return not serious
+            self.say(f"search waits: {trouble[0]['message']}")
+            begin = time.monotonic()
+            time.sleep(SEARCH_WAIT)
+            self.check_health()
+            self.patience -= time.monotonic() - begin
+
+
 def search_albums(lidarr, artists, limit, default_profile, now, report):
-    """Search a few albums one after the other and stop when no indexer or download client is left."""
+    """Search a few albums one after the other, as long as no indexer and no download client is missing."""
     queue = lidarr.api.get("queue", page=1, pageSize=1000, includeUnknownArtistItems="true")
     busy = {item["albumId"] for item in queue["records"] if item.get("albumId")}
-    try:
-        lidarr.run_command("CheckHealth", SEARCH_TIMEOUT)
-    except Fail as exc:
-        # One check that fails, for example the one for updates, must not cost the searches.
-        report.note(f"{exc.message}; the last known health decides")
-    for artist, album in search_order(artists, now, busy, default_profile)[:limit]:
-        # The same source also warns when only the search by hand has no indexer; its help link tells them apart.
-        trouble = [item for item in lidarr.api.get("health") if item["source"] in SEARCH_BLOCKERS
-                   and "interactive-search" not in (item.get("wikiUrl") or "")]
-        if trouble:
-            serious = [item for item in trouble if SEARCH_BLOCKERS[item["source"]]]
-            (report.finding if serious else report.note)(f"search stopped: {(serious or trouble)[0]['message']}")
+    gate = SearchGate(lidarr, report)
+    gate.check_health()
+    for number, (artist, album) in enumerate(search_order(artists, now, busy, default_profile)[:limit]):
+        if number:
+            time.sleep(SEARCH_PAUSE)
+        if not gate.opens():
             return
         try:
             command = lidarr.run_command("AlbumSearch", SEARCH_TIMEOUT, albumIds=[album.id])
@@ -1869,7 +1995,11 @@ def judge_refused(lidarr, item, report, write):
         # Without the artist's name, because no accept entry may hide it.
         report.finding(f"{label}: only {came} files of a download came in, of {len(rows)}")
         return False
-    log(f"IMPORT {label}: {count}, which Lidarr had refused")
+    if len(rows) < len(tracks):
+        # While songs are missing, Lidarr takes any copy and first deletes the files that are there.
+        api.call("PUT", "album/monitor", {"albumIds": [album["id"]], "monitored": False})
+        count += ", and its bookmark is off, because Lidarr would replace it"
+    log(f"IMPORT {label}: {count}; Lidarr had refused it")
     return True
 
 
@@ -2060,7 +2190,7 @@ def sync_steps(lidarr, prowlarr, plex):
     if lidarr:
         steps.append(functools.partial(lidarr.sync, LIDARR_LAST))
     if prowlarr:
-        steps += [functools.partial(prowlarr.sync, ("applications",)), prowlarr.remove_absent]
+        steps += [functools.partial(prowlarr.sync, ("applications", "indexer")), prowlarr.remove_absent]
     if lidarr:
         steps += [functools.partial(lidarr.sync, ("rootfolder",)), lidarr.remove_absent]
     return steps
@@ -2132,6 +2262,8 @@ def run(args, now):
     ready = all([attempt(step, write) for step in sync_steps(lidarr, prowlarr, plex)]) and ready
     if ready and write and report.changes:
         ready = attempt(read_back, lidarr, prowlarr, plex, report)
+    if prowlarr and desired["prowlarr"].get("indexer"):
+        attempt(check_definitions, prowlarr, report)
     if lidarr:
         artists = read_library(lidarr)
         keep_wishes(lidarr, store, artists, report, now, write)

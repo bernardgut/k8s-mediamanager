@@ -438,6 +438,12 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.21.0: nothing to do. arr-sync now waits 15 seconds between two searches, because public trackers refuse
+after a few quick ones, and up to a quarter of an hour in all for an indexer that has just failed; then it goes on with
+the others. Before, such a failure ended the searches of the day. Every fifth search is for a lossy album, and an album that `arrSync.importRefused` imports without
+its vinyl disc loses its bookmark. New: search sources as code (`prowlarr.definitions` and
+`arrSync.apps.prowlarr.indexer`), described under [arr-sync](#arr-sync).
+
 Upgrading to 2.20.1: with `bookRequests.originals` or `originalOnly` the requests helper now asks Wikidata first, because
 Open Library keeps many translations as works of their own that do not name the original. Its network policy allows the
 new host.
@@ -1205,7 +1211,7 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 |---|---|---|
 | `arrSync.mode` | `plan` | `plan` prints the differences and runs the checks; `apply` also writes, saves the wish list and searches |
 | `arrSync.suspend` | `false` | stops the schedule |
-| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist is back on the default profile |
+| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist has the default profile. Every fifth search is for a lossy one |
 | `arrSync.importRefused` | `false` | imports downloads that Lidarr refused although they are right, see below |
 | `arrSync.accept` | `[]` | known deviations; they are printed but do not fail the run. `{artist: ..., reason: ...}` covers the options of an artist, `{folder: /music/..., reason: ...}` the findings of one album |
 | `arrSync.state` | Lidarr's claim, `arr-sync` | folder of the wish list copies; the job mounts nothing else of the claim |
@@ -1216,8 +1222,39 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
   the app's.
 - **Secrets** are written as `{$file: /arr-secrets/<Secret>/<key>}`; plain text is refused. The job mounts every Secret
   named that way, sends it on every run, and never prints it.
-- **Lossless and exceptions.** A quality profile is a list of allowed qualities, best last; everything else ranks below.
-  For an album that exists only as MP3, switch its artist to an exception profile, search, and switch back.
+- **Lossless, and MP3 as second choice.** A quality profile is a list of allowed qualities, best last; everything else
+  ranks below. With `allowed: [{MP3: [AAC-320, MP3-320, MP3-VBR-V0]}, {Lossless: [...]}]`, the cutoff on `Lossless` and
+  `upgradeAllowed: true` an album that nobody offers in lossless quality comes as MP3, and later searches look for a
+  better copy. For a single exception, switch its artist to another profile, search, and switch back.
+
+  WARNING: while songs of an album are missing, Lidarr takes any copy of it, even a worse one, and first deletes the files
+  that are there. The job never searches such an album, but "Search All", a search for the artist and RSS do. Turn the
+  bookmark of an incomplete album off.
+- **Search sources.** `arrSync.apps.prowlarr.indexer` keeps indexers for public sites in Prowlarr; one with a login is
+  added in its page. Each names its definition, which cannot be changed later. An application in Prowlarr with tags gets
+  only the indexers that share one, an application without tags gets all, and it needs `syncLevel: fullSync`. Tags must
+  exist in Prowlarr. Under `fields`, text goes in quotes, and a choice is its place in the sorted list, from 0. An
+  indexer whose test fails is added all the same, and that run ends with a finding. Other indexers are left alone and
+  not named.
+
+  A site that Prowlarr does not know, or knows badly, gets a definition of your own in `prowlarr.definitions`: the text of
+  a [Cardigann file](https://wiki.servarr.com/prowlarr/cardigann-yml-definition), which the chart puts into Prowlarr's
+  folder `Definitions/Custom`. Its file name and its `name` must be ones that Prowlarr does not have. A changed text
+  restarts Prowlarr.
+
+  ```yaml
+  prowlarr:
+    definitions:
+      my-site: |
+        id: my-site
+        name: My Site
+        # links, caps, search ...
+  arrSync:
+    apps:
+      prowlarr:
+        indexer:
+          My Site: {definitionName: my-site, enable: true, priority: 30, tags: [music]}
+  ```
 - **By hand:** `kubectl create job --from=cronjob/<release>-k8s-mediamanager-arr-sync arr-sync-manual`. For another
   mode change the argument: add `--dry-run=client -o json | jq '.spec.template.spec.containers[0].args = ["plan"]' |
   kubectl create -f -`.
@@ -1243,8 +1280,10 @@ kube-state-metrics and a daily schedule.
 | `Lidarr knows no track for ...` | a leftover or an edition Lidarr does not know: Manual Import from this folder, or delete it |
 | `wishes vanished: ...` | you removed them, or Lidarr dropped an artist its metadata server did not find: restore the named copy. `(now part of ...)`: MusicBrainz merged two entries, which costs the wish; restoring makes it again |
 | `files vanished: ...` | files are gone from the disk without Lidarr's doing: bring them back, or let Lidarr search the album again |
+| `... is added without a test ...` | the site did not answer Prowlarr, or a setting is wrong: Test in Prowlarr. The next run says nothing any more |
+| `prowlarr: Indexers have no definition ...` | its text in `prowlarr.definitions` is gone or damaged; every search on it fails |
 | `the metadata server does not answer ...` | wait a few days; see "Another metadata server" |
-| `search stopped: ...`, `search of ...` | no indexer or download client is left: System, Status in Lidarr names it. As a mere note it is one indexer's short failure; the next run goes on |
+| `search stopped: ...`, `search of ...` | no indexer or download client is left, although the run has waited a quarter of an hour: System, Status in Lidarr names it |
 | `download ... is in the queue since ...`, `download ... was added by hand ...`, `indexer: ...` | checked on Tuesdays: import or remove the download under Activity; repair the indexer in Prowlarr |
 | `only n files of a download came in ...` | the disk was full, or a file could not be read: import the rest by hand under Activity, Queue. Or delete the files of the album; then the next run tries again |
 | `refused download ...: ...` | Lidarr failed while the job looked at this download; the next run tries again. When it stays, import or remove it under Activity |
@@ -1263,11 +1302,11 @@ an album if all of this is true:
 - the disk keeps the free space that Lidarr's settings ask for.
 
 The log names each import, and for every other download in Lidarr's state `importFailed` the reason why it stays out; `plan`
-only writes what would happen. If Cleanuparr removes failed imports, give the job two days:
+only writes what would happen. What stays out blocks its album until it is removed: do that with "Add to blocklist", or the next
+search takes the same release again. If Cleanuparr removes failed imports, give the job two days:
 `cleanuparr.config.arr.lidarr.failedImportMaxStrikes` times the interval of its queue cleaner should be at least 48 hours, or it
-deletes a download before a run has seen it. An album without its vinyl disc stays on Lidarr's list of missing albums. The daily
-searches leave it alone, but RSS, "Search All" and a search for the artist load it again and again, so turn the album's bookmark
-off if you use them.
+deletes a download before a run has seen it. When an album comes without its vinyl disc, the job turns the album's bookmark off:
+Lidarr would count it as missing and load it again and again.
 
 **Wish list.** Wishes are made in Lidarr's page. Every `apply` writes them to a dated file with MusicBrainz ids and names
 only and keeps 90. To put lost wishes back, run the mode `restore` with the name of a copy as second argument

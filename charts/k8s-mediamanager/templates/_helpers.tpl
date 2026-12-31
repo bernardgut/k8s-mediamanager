@@ -624,6 +624,33 @@ capabilities:
 {{- end }}
 
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{/* ConfigMap with Prowlarr's own indexer definitions, or nothing. Its name      */}}
+{{/* follows the content, so that a change restarts Prowlarr, which reads them    */}}
+{{/* only at its start.                                                           */}}
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
+{{- define "k8s-mediamanager.prowlarr.definitionsName" -}}
+{{- $definitions := .Values.prowlarr.definitions | default dict -}}
+{{- if and .Values.prowlarr.enabled $definitions -}}
+{{- range $name, $text := $definitions -}}
+{{- if not (regexMatch "^[a-z0-9]([a-z0-9-]*[a-z0-9])?$" $name) -}}
+{{- fail (printf "prowlarr.definitions: %q must be lower case letters, digits and dashes" $name) -}}
+{{- end -}}
+{{- if not (kindIs "string" $text) -}}
+{{- fail (printf "prowlarr.definitions.%s must be text (|), because the order of its fields counts" $name) -}}
+{{- end -}}
+{{- /* One broken definition can cost Prowlarr its whole list of sites. */ -}}
+{{- $parsed := fromYaml $text -}}
+{{- range list "id" "name" "links" "caps" "search" -}}
+{{- if empty (get $parsed .) -}}
+{{- fail (printf "prowlarr.definitions.%s has no %s, or is no valid YAML: %v" $name . ($parsed.Error | default "")) -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+{{- printf "%s-prowlarr-definitions-%s" (include "k8s-mediamanager.fullname" .) (toJson $definitions | sha256sum | trunc 8) -}}
+{{- end -}}
+{{- end }}
+
+{{/* ────────────────────────────────────────────────────────────────────────── */}}
 {{/* Init container — copies config.xml if missing                             */}}
 {{/* Accepts: .context, .component                                             */}}
 {{/* ────────────────────────────────────────────────────────────────────────── */}}
@@ -1233,7 +1260,7 @@ webui_password
 {{- end -}}
 {{- $json := toJson $out -}}
 {{- /* The desired state lies in a ConfigMap; the script refuses the same, but only when the job runs. */ -}}
-{{- with regexFind "\"[^\"]*(?i:password|token|secret|apikey)\":\"[^\"]" $json -}}
+{{- with regexFind "\"[^\"]*(?i:password|token|secret|apikey|cookie|passkey)\":\"[^\"]" $json -}}
 {{- fail (printf "arrSync.apps: %s holds plain text; name a Secret file instead: {$file: /arr-secrets/<Secret>/<key>}" (regexFind "[^\"]+" .)) -}}
 {{- end -}}
 {{- $json -}}

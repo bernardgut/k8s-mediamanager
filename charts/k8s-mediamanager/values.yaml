@@ -285,6 +285,10 @@ prowlarr:
   # Above the .NET host shutdown timeout (up to 30 s), so the app exits before SIGKILL.
   terminationGracePeriodSeconds: 120
 
+  # Indexer definitions (Cardigann YAML as text) beside those that Prowlarr loads itself: <file name>: |. File name and
+  # `name` must be new to Prowlarr. Files that you have put into Definitions/Custom by hand are hidden meanwhile.
+  definitions: {}
+
   # Byparr/FlareSolverr sidecar for CAPTCHA solving
   flaresolverr:
     enabled: true

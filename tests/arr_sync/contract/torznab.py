@@ -1,10 +1,11 @@
-"""A fake indexer for the lab: Torznab answers and torrents of generated test albums, with itself as the web seed.
+"""A fake indexer for the lab: Torznab and JSON answers and torrents of generated albums, with itself as the web seed.
 
 Runs in the lab's Python container on /data. Every folder in /data/albums becomes one search result with a torrent whose
 only source is this server, so qBittorrent needs no peer and nothing leaves the lab.
 """
 import hashlib
 import http.server
+import json
 import pathlib
 import re
 import urllib.parse
@@ -42,15 +43,21 @@ def torrent(folder):
         "files": [{"length": path.stat().st_size, "path": list(path.relative_to(folder).parts)} for path in files]}})
 
 
-def results():
-    """Return the search answer: every album, whatever was asked, as public indexers do more or less."""
-    items = []
+def albums():
+    """Yield (title, size, link) of every album, whatever was asked, as public indexers do more or less."""
     for folder in sorted(path for path in DATA.iterdir() if path.is_dir()):
         # Tones compress far better than music, so their real size would fall under Lidarr's limit for FLAC.
-        size = 10 * sum(path.stat().st_size for path in folder.rglob("*") if path.is_file())
-        link = f"{BASE}/torrent/{urllib.parse.quote(folder.name)}"
+        size = sum(path.stat().st_size * (1 if path.suffix == ".mp3" else 10)
+                   for path in folder.rglob("*") if path.is_file())
+        yield folder.name, size, f"{BASE}/torrent/{urllib.parse.quote(folder.name)}"
+
+
+def results():
+    """Return the Torznab answer."""
+    items = []
+    for title, size, link in albums():
         items.append(
-            f"<item><title>{xml.sax.saxutils.escape(folder.name)}</title><guid>{link}</guid>"
+            f"<item><title>{xml.sax.saxutils.escape(title)}</title><guid>{link}</guid>"
             f"<pubDate>Thu, 01 Jan 2026 00:00:00 +0000</pubDate><size>{size}</size><link>{link}</link>"
             f'<enclosure url="{link}" length="{size}" type="application/x-bittorrent"/>'
             '<torznab:attr name="category" value="3040"/><torznab:attr name="seeders" value="50"/>'
@@ -72,6 +79,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path == "/api":
             caps = urllib.parse.parse_qs(url.query).get("t") == ["caps"]
             return self.answer((CAPS if caps else results()).encode(), "application/xml")
+        if path == "/search.json":
+            # Never empty, because Prowlarr and Lidarr take an indexer without results for a broken one.
+            hits = [{"title": title, "size": size, "link": link, "seeders": 50} for title, size, link in (
+                *albums(), ("Nobody - Nothing (2000) [FLAC]", 300 << 20, f"{BASE}/torrent/none"))]
+            return self.answer(json.dumps({"hits": hits}).encode(), "application/json")
         kind, _, name = path.lstrip("/").partition("/")
         target = (DATA / name).resolve()
         if DATA not in target.parents or not target.exists():
