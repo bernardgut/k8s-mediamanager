@@ -62,6 +62,8 @@ SEARCH_WAIT = 75
 SEARCH_PATIENCE = 12 * SEARCH_WAIT
 REFRESH_TIMEOUT = 3600
 PLEX_SCAN_TIMEOUT = 600
+# With more folders to read again than this, one scan of the whole section is less work.
+FOLDER_SCANS = 20
 # For reading every file of a refused download, and again for copying it. The Job's deadline covers a last one that
 # begins just before LAST_REFUSED is over.
 IMPORT_TIMEOUT = 900
@@ -1153,19 +1155,23 @@ class Plex:
             numbers |= {str(item["ratingKey"]) for item in items}
         return None if playlists is None else numbers
 
-    def scan(self, key):
-        """Scan all folders of a section and wait for the end.
+    def scan(self, key, *folders):
+        """Scan some folders of a section, or all of it, and wait until Plex scans nothing any more.
 
-        Raises:
-            Fail: When the scan takes too long.
+        A wait of more than PLEX_SCAN_TIMEOUT ends with a note, because the scan of another section can take hours.
         """
-        self.api.call("GET", f"library/sections/{key}/refresh")
+        for folder in folders or (None,):
+            self.api.call("GET", f"library/sections/{key}/refresh", params={"path": folder} if folder else None)
         deadline = time.monotonic() + PLEX_SCAN_TIMEOUT
-        time.sleep(2)
-        while self.section().get("refreshing"):
-            if time.monotonic() > deadline:
-                raise Fail(EXIT_ERROR, f"plex: the scan of section {key} runs longer than {PLEX_SCAN_TIMEOUT} s")
+        quiet = 0
+        while quiet < 2:
             time.sleep(2)
+            # Plex reads one section after the other, and one that waits for its turn does not show it.
+            busy = any(section.get("refreshing") for section in self._paged("library/sections"))
+            quiet = 0 if busy else quiet + 1
+            if busy and time.monotonic() > deadline:
+                self.report.note(f"plex: scans run longer than {PLEX_SCAN_TIMEOUT} s")
+                return
 
     def empty_trash(self, key):
         """Remove the entries of deleted files from a section."""
@@ -1455,7 +1461,7 @@ def compare_albums(expected, tracks, root):
     """Check that every album folder is exactly one Plex album under the right artist, and the reverse.
 
     Args:
-        expected: folder -> (album artist, number of files).
+        expected: folder -> (album artist, the paths of its files).
         tracks: The PlexTracks of the section.
         root: The folder of Lidarr's library; Plex tracks elsewhere are ignored.
 
@@ -1469,7 +1475,7 @@ def compare_albums(expected, tracks, root):
             folders[folder].append(track)
             albums[track.album].add(folder)
     findings = []
-    for folder, (artist, files) in sorted(expected.items()):
+    for folder, (artist, paths) in sorted(expected.items()):
         found = folders.get(folder)
         if not found:
             findings.append(Finding(f"{folder}: not in Plex", artist, folder))
@@ -1484,8 +1490,10 @@ def compare_albums(expected, tracks, root):
         wrong = sorted({track.artist for track in found if not same_name(track.artist, artist)})
         if wrong:
             findings.append(Finding(f"{folder}: under {wrong} in Plex instead of {artist!r}", artist, folder))
-        if len(found) != files:
-            findings.append(Finding(f"{folder}: {len(found)} of {files} tracks in Plex", artist, folder))
+        known = len({track.path for track in found} & paths)
+        if known < len(paths) or len(found) > known:
+            others = f", and {len(found) - known} that Lidarr does not know" if len(found) > known else ""
+            findings.append(Finding(f"{folder}: {known} of {len(paths)} tracks in Plex{others}", artist, folder))
     for folder in sorted(set(folders) - set(expected)):
         artist = folders[folder][0].artist
         findings.append(Finding(f"{folder}: in Plex but not in Lidarr", artist, folder))
@@ -1577,6 +1585,33 @@ def check_unknown_files(lidarr, report):
                        folder=folder)
 
 
+def mend_gaps(plex, section, wanted, tracks):
+    """Let Plex read the folders again whose files it does not know, and tell whether there were any.
+
+    Plex drops a request for a folder that it is just reading, so it can miss files that Lidarr copies meanwhile.
+
+    Args:
+        plex: The Plex server.
+        section: The music section.
+        wanted: folder -> the paths of its files.
+        tracks: The PlexTracks of the section.
+    """
+    known = collections.defaultdict(set)
+    for track in tracks:
+        if not track.deleted:
+            known[posixpath.dirname(track.path)].add(track.path)
+    gaps = sorted(folder for folder, paths in wanted.items() if known[folder] != paths)
+    if len(gaps) > FOLDER_SCANS:
+        log(f"WRITE plex: full scan of {section['title']!r}, because files of {len(gaps)} folders are unknown")
+        plex.scan(section["key"])
+    elif gaps:
+        for folder in gaps:
+            count = f"{len(known[folder] & wanted[folder])} of {len(wanted[folder])}"
+            log(f"WRITE plex: scan of {folder}, {count} files are known")
+        plex.scan(section["key"], *gaps)
+    return bool(gaps)
+
+
 def check_plex(plex, artists, root, now, report, write):
     """Compare Lidarr's album folders with the Plex section, and empty its trash when the run has no finding.
 
@@ -1592,7 +1627,7 @@ def check_plex(plex, artists, root, now, report, write):
     if section is None:
         report.note("plex: no music section yet, album comparison skipped")
         return
-    expected, young = {}, set()
+    expected, young, asked = {}, set(), False
     for artist in artists:
         for album in artist.albums:
             by_folder = collections.defaultdict(list)
@@ -1602,7 +1637,8 @@ def check_plex(plex, artists, root, now, report, write):
                 report.finding(f"{artist.name} - {album.title}: files in {sorted(by_folder)}",
                                artist.name, min(by_folder))
             for folder, files in by_folder.items():
-                expected[folder] = (artist.name, len(files))
+                # Two albums with the same name and year share a folder.
+                expected.setdefault(folder, (artist.name, set()))[1].update(file.path for file in files)
                 if max(file.added for file in files) > now - SETTLE_TIME:
                     young.add(folder)
     tracks = plex.tracks(section["key"])
@@ -1610,6 +1646,11 @@ def check_plex(plex, artists, root, now, report, write):
         # Plex ignores Lidarr's scans of single folders until a full scan has found something in the library's folder.
         log(f"WRITE plex: first full scan of {section['title']!r}")
         plex.scan(section["key"])
+        asked = True
+    elif write:
+        settled = set(expected) - young - {entry.get("folder") for entry in report.accept}
+        asked = mend_gaps(plex, section, {folder: expected[folder][1] for folder in settled}, tracks)
+    if asked:
         section, tracks = plex.section(), plex.tracks(section["key"])
     scanned = from_epoch(section.get("scannedAt") or 1)
     if now - scanned > SCAN_MAX_AGE:
@@ -1635,6 +1676,9 @@ def check_plex(plex, artists, root, now, report, write):
             track.number for track in tracks if not track.deleted}
         if report.findings:
             report.note(f"plex: {trash} entries stay in the trash until a run without findings")
+        elif asked:
+            # The scan may have put entries there of files that Plex could not reach just then.
+            report.note(f"plex: {trash} entries stay in the trash until a run that needs no scan")
         elif shown is None:
             report.note(f"plex: {trash} entries stay in the trash, because the playlists cannot be read")
         elif shown & fresh:
@@ -1742,7 +1786,7 @@ def search_order(artists, now, busy, default_profile):
     rows.sort(key=lambda row: row[:2])
     lossy = [row for row in rows if row[0] == 2]
     for place in range(LOSSY_TURN - 1, len(rows), LOSSY_TURN):
-        if not lossy or rows[place][0] == 2:
+        if not lossy or rows[place][0] >= 2:
             break
         rows.remove(lossy[0])
         rows.insert(place, lossy.pop(0))

@@ -39,6 +39,7 @@ ACDC, ACDC_ALBUM = "66c662b6-6e2f-4930-8610-912e24c63ed1", "Flick of the Switch"
 # Loaded with names that Lidarr refuses: the first with the right songs, the second with others.
 RIGHT, OTHER = "Powerage", "Let There Be Rock"
 ONLY_MP3 = "Highway to Hell"
+MISSED = ("Ballbreaker", "Stiff Upper Lip")
 # Ids that MusicBrainz has merged into those of the artist and of the live album.
 OLD_BUCKLEY, OLD_LIVE_ALBUM = "895ac4f8-d9e5-4a15-8861-e0bd4a9c1507", "174715da-3634-4a02-b6fd-367a7098dcf7"
 
@@ -645,7 +646,37 @@ class Contract(unittest.TestCase):
         self.settled("apply", desired=self.changed(accept=accept, prowlarr__absent={"indexer": ["Dead Site"]}))
         self.assertNotIn("Dead Site", [item["name"] for item in self.prowlarr.api.get("indexer")])
 
-    def test_16_exporter_reads_this_version(self):
+    def test_16_an_album_that_plex_has_missed_is_read_again(self):
+        """Without a word from Lidarr only the job tells Plex about the files."""
+        api, accept = self.lidarr.api, [{"artist": "The La’s", "reason": "test"}]
+        connection = next(item for item in api.get("notification") if item["name"] == "Plex")
+        api.call("PUT", f"notification/{connection['id']}", {
+            **connection, "onReleaseImport": False, "onUpgrade": False, "onTrackRetag": False})
+        artist = next(item for item in api.get("artist") if item["foreignArtistId"] == ACDC)
+        counts = []
+        for title in MISSED:
+            counts.append(self.tones(artist, self.album(artist["id"], title), f"ACDC/{title}"))
+            self.upload(f"ACDC/{title}", "originals", "")
+            self.assertEqual(self.import_copy(artist["id"], f"ACDC/{title}"), counts[-1])
+
+        def known():
+            """Return the number of songs of each album in Plex."""
+            paths = [track.path for track in self.plex.tracks(self.plex.section()["key"])]
+            return [sum(f"/{title} (" in path for path in paths) for title in MISSED]
+        for _ in range(16):
+            text = self.sync("plan", desired=self.changed(accept=accept), expect=arr_sync.EXIT_FINDINGS)
+            if text.count("FINDING") == len(MISSED):
+                break
+            time.sleep(1.5)
+        self.assertEqual(known(), [0, 0])
+        for title in MISSED:
+            self.assertRegex(text, rf"FINDING /music/AC\+DC/{title} \(\d+\): not in Plex")
+        text = self.sync("apply", desired=self.changed(accept=accept))
+        for title, count in zip(MISSED, counts):
+            self.assertRegex(text, rf"WRITE plex: scan of /music/AC\+DC/{title} \(\d+\), 0 of {count} files are known")
+        self.assertEqual(known(), counts)
+
+    def test_17_exporter_reads_this_version(self):
         """The metrics sidecar understands this Lidarr and gets its key from the environment."""
         with tempfile.NamedTemporaryFile("w", dir=SECRETS, suffix=".env") as env:
             env.write(f"APIKEY={(SECRETS / 'my-lidarr/api_key').read_text()}\n"

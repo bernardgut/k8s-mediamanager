@@ -438,9 +438,14 @@ Upgrading to 2.11.0: while Radarr, Sonarr and Lidarr were all off, the network p
 and without Cleanuparr that of qBittorrent did too. Both now admit only the gateway and the pods of their own namespace.
 A client in another namespace, or one that comes through a `NodePort`, needs a `CiliumNetworkPolicy` of its own.
 
+Upgrading to 2.22.0: nothing to do. When Plex does not know all files of an album, arr-sync in mode `apply` lets Plex read
+the folder again and reports only what is still missing. Plex drops a request for a folder that it is just reading, so it
+can miss songs when several albums are imported at the same time. The comparison now looks at the names of the files, not
+only at their number, so it also finds an upgrade that Plex has missed.
+
 Upgrading to 2.21.0: nothing to do. arr-sync now waits 15 seconds between two searches, because public trackers refuse
 after a few quick ones, and up to a quarter of an hour in all for an indexer that has just failed; then it goes on with
-the others. Before, such a failure ended the searches of the day. Every fifth search is for a lossy album, and an album that `arrSync.importRefused` imports without
+the others. Before, such a failure ended the searches of the day. In runs of five or more every fifth search is for a lossy album, and an album that `arrSync.importRefused` imports without
 its vinyl disc loses its bookmark. New: search sources as code (`prowlarr.definitions` and
 `arrSync.apps.prowlarr.indexer`), described under [arr-sync](#arr-sync).
 
@@ -1211,7 +1216,7 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 |---|---|---|
 | `arrSync.mode` | `plan` | `plan` prints the differences and runs the checks; `apply` also writes, saves the wish list and searches |
 | `arrSync.suspend` | `false` | stops the schedule |
-| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist has the default profile. Every fifth search is for a lossy one |
+| `arrSync.search.enabled`, `.albumsPerRun` | `false`, `7` | searches wished albums without files: new releases first, then those not searched for 14 days; then lossy albums whose artist has the default profile. In runs of five or more every fifth search is for a lossy one |
 | `arrSync.importRefused` | `false` | imports downloads that Lidarr refused although they are right, see below |
 | `arrSync.accept` | `[]` | known deviations; they are printed but do not fail the run. `{artist: ..., reason: ...}` covers the options of an artist, `{folder: /music/..., reason: ...}` the findings of one album |
 | `arrSync.state` | Lidarr's claim, `arr-sync` | folder of the wish list copies; the job mounts nothing else of the claim |
@@ -1261,8 +1266,9 @@ follows. The job shares Lidarr's claim, so it runs on Lidarr's node; with `arrSy
 
 A run fails when it finds something, so the usual alert for failed Jobs reports it; the log names each finding. When only
 Prowlarr or Plex fails, Lidarr's part still runs: settings, wish list and checks. Plex's trash is emptied only in a run
-without findings, because its entries hold the play counts of files that may come back, and not while a playlist shows a
-file that was deleted less than a week ago, because the entry of the playlist would go with it.
+without findings that had to ask Plex for no scan, because its entries hold the play counts of files that may come back,
+and not while a playlist shows a file that was deleted less than a week ago, because the entry of the playlist would go
+with it.
 `KmmArrSyncStale` (with `global.prometheusRule.enabled`) fires when no run succeeded for two days; it needs
 kube-state-metrics and a daily schedule.
 
@@ -1271,7 +1277,7 @@ kube-state-metrics and a daily schedule.
 | `quality profile ...`, `metadata profile ...`, `new albums ... instead of ...` | the artist was added with other options: correct it under Edit, or accept the artist |
 | `switched off, so its n wished albums are never searched` | Monitor "None" in the Add dialog switches the artist off: turn the bookmark of the artist on |
 | `last scan of ... was ...` | Plex refuses scans: look for errors of its message service (`plex.bz`) in its log. Or its periodic scan is off, as in a new installation: set `plex.preferences.ScheduledLibraryUpdatesEnabled` to `"1"` and `ScheduledLibraryUpdateInterval` to `"43200"` |
-| `not in Plex`, `n of m tracks in Plex` | the scan request of an import was lost, so scan the library in Plex; or files are gone from the disk, see `files vanished` |
+| `not in Plex`, `n of m tracks in Plex` | with `apply` Plex was asked to read the folder again and still lacks files: look for errors in its log. Or files are gone from the disk, see `files vanished` |
 | `in Plex but not in Lidarr`, `files in [...]` | a folder Lidarr does not manage, or an album in two folders: rename the files in Lidarr, or remove the folder |
 | `split into ...`, `one Plex album together with ...`, `under ... instead of ...` | Plex grouped differently: check the tags with Preview Retag in Lidarr, then Refresh Metadata in Plex; accept the folder of a case that stays |
 | `the files differ from Lidarr's tags in ...` | the files were not tagged at import: Preview Retag for the album |

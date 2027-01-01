@@ -605,10 +605,12 @@ class AlbumsTest(Base):
     def tracks(folder, key, count=2, name="A", **changes):
         """Return the Plex tracks of one folder."""
         values = {"album_title": "One", "artist": name, "deleted": False, **changes}
-        return [arr_sync.PlexTrack(f"{folder}/{index}.flac", key, **values) for index in range(count)]
+        return [arr_sync.PlexTrack(f"{folder}/{index:02d}.flac", key, **values) for index in range(1, count + 1)]
 
     def compare(self, expected, *groups):
-        """Return the texts of the findings."""
+        """Return the texts of the findings; `expected` holds (album artist, number of files) for each folder."""
+        expected = {folder: (name, {f"{folder}/{index:02d}.flac" for index in range(1, count + 1)})
+                    for folder, (name, count) in expected.items()}
         return [finding.text for finding in arr_sync.compare_albums(expected, sum(groups, []), "/music")]
 
     def test_matching_library_is_silent(self):
@@ -748,6 +750,90 @@ class AlbumsTest(Base):
         plex, report, _ = self.check([], library, write=False)
         plex.scan.assert_not_called()
         self.assertEqual(len(report.findings), 1)
+
+    def test_folder_with_missing_songs_is_read_again(self):
+        """Plex misses files that Lidarr copies while it reads the folder; only what stays away is a finding."""
+        folder = "/music/A/One (2001)"
+        library, whole = [artist(albums=[album(files=3)])], self.tracks(folder, "1", 3)
+        plex, report, text = self.check(whole[:2], library, scan=whole)
+        plex.scan.assert_called_once_with("6", folder)
+        self.assertEqual(report.findings, [])
+        self.assertIn(f"WRITE plex: scan of {folder}, 2 of 3 files are known", text)
+        report = self.check(whole[:2], library)[1]
+        self.assertEqual([finding.text for finding in report.findings], [f"{folder}: 2 of 3 tracks in Plex"])
+        plex, report, _ = self.check(whole[:2], library, write=False)
+        plex.scan.assert_not_called()
+        self.assertEqual(len(report.findings), 1)
+        fresh = [artist(albums=[album(files=[file(1), file(2, added=NOW - datetime.timedelta(minutes=5))])])]
+        for tracks, artists, accept in ((whole, library, ()), (whole[:1], fresh, ()),
+                                        (whole[:2], library, [{"folder": folder, "reason": "known"}])):
+            self.check(tracks, artists, accept=accept)[0].scan.assert_not_called()
+
+    def test_other_files_do_not_stand_in_for_the_missing_ones(self):
+        """Such as the old ones after an upgrade that Plex has missed."""
+        folder = "/music/A/One (2001)"
+        library, whole = [artist(albums=[album(files=3)])], self.tracks(folder, "1", 3)
+        old = [dataclasses.replace(track, path=track.path.replace(".flac", ".mp3")) for track in whole]
+        plex, report, text = self.check(old, library)
+        plex.scan.assert_called_once_with("6", folder)
+        self.assertIn("0 of 3 files are known", text)
+        self.assertEqual([finding.text for finding in report.findings],
+                         [f"{folder}: 0 of 3 tracks in Plex, and 3 that Lidarr does not know"])
+        report = self.check(whole + old[:1], library)[1]
+        self.assertEqual([finding.text for finding in report.findings],
+                         [f"{folder}: 3 of 3 tracks in Plex, and 1 that Lidarr does not know"])
+
+    def test_two_albums_in_one_folder(self):
+        """They have the same name and year; together they hold what Plex shows there."""
+        library = [artist(albums=[album(1, files=[file(1), file(2)]), album(2, files=[file(3)])])]
+        plex, report, _ = self.check(self.tracks("/music/A/One (2001)", "1", 3), library)
+        plex.scan.assert_not_called()
+        self.assertEqual(report.findings, [])
+
+    def test_trash_waits_after_a_scan(self):
+        """The scan marks every file as deleted that Plex cannot reach just then, also where nothing is compared."""
+        folder = "/music/A/One (2001)"
+        library, whole = [artist(albums=[album(files=3)])], self.tracks(folder, "1", 3)
+        lost = self.tracks("/songs/B", "9", deleted=True)
+        plex, report, text = self.check(whole[:2], library, scan=whole + lost)
+        plex.empty_trash.assert_not_called()
+        self.assertEqual(report.findings, [])
+        self.assertIn("NOTE plex: 2 entries stay in the trash until a run that needs no scan", text)
+        self.check(lost, library, scan=whole + lost)[0].empty_trash.assert_not_called()
+        self.check(whole + lost, library)[0].empty_trash.assert_called_once()
+
+    def test_many_gaps_are_mended_with_one_scan(self):
+        """Such as after a day without Plex; the time of the last scan is read again."""
+        folders = [f"/music/A/{number}" for number in range(arr_sync.FOLDER_SCANS + 1)]
+        library = [artist(albums=[album(number, files=[file(1, folder)]) for number, folder in enumerate(folders)])]
+        other = self.tracks("/music/A/Old", "9")
+        plex, _, text = self.check(other, library, scan=other)
+        plex.scan.assert_called_once_with("6")
+        self.assertIn("WRITE plex: full scan of 'Music', because files of 21 folders are unknown", text)
+        self.assertEqual(plex.section.call_count, 2)
+        plex = self.check(other, [artist(albums=library[0].albums[1:])], scan=other)[0]
+        plex.scan.assert_called_once_with("6", *sorted(folders[1:]))
+
+    def test_scan_waits_until_plex_is_idle(self):
+        """A section that waits for its turn behind another one does not show it."""
+        def scan(*states, folders=(), ticks=0):
+            plex = object.__new__(arr_sync.Plex)
+            plex.api, plex.report, left = mock.Mock(), arr_sync.Report(), iter(states)
+            plex.api.call.side_effect = lambda method, path, params=None, headers=None: None if "refresh" in path else {
+                "MediaContainer": {"size": 2, "Directory": [
+                    {"key": str(key), "refreshing": busy} for key, busy in enumerate(next(left))]}}
+            clock = iter(range(0, 99999, ticks or 1))
+            with mock.patch.object(arr_sync.time, "sleep") as pause, \
+                    mock.patch.object(arr_sync.time, "monotonic", lambda: next(clock)):
+                text = captured(plex.scan, "6", *folders)[1]
+            asked = [call.kwargs["params"] for call in plex.api.call.call_args_list if "refresh" in call.args[1]]
+            return asked, pause.call_count, text
+        films, idle = (True, False), (False, False)
+        self.assertEqual(scan(films, idle, films, idle, idle), ([None], 5, ""))
+        self.assertEqual(scan(idle, idle, folders=("/music/A & B", "/music/C")),
+                         ([{"path": "/music/A & B"}, {"path": "/music/C"}], 2, ""))
+        self.assertEqual(scan(films, films, films, ticks=400)[1:],
+                         (2, "arr-sync: NOTE plex: scans run longer than 600 s\n"))
 
     def test_album_in_another_folder_does_not_replace_the_full_scan(self):
         """The section can hold albums that Lidarr does not manage before the first import."""
@@ -1308,6 +1394,10 @@ class SearchTest(Base):
         self.assertEqual(order(9, 3, 8, 5), ["0", "1", "2", "3", "mp3 8", "4", "5", "6", "7", "mp3 5", "8", "mp3 3"])
         self.assertEqual(order(9, 3), ["0", "1", "2", "3", "mp3 3", "4", "5", "6", "7", "8"])
         self.assertEqual(order(3, 3, 8), ["0", "1", "2", "mp3 8", "mp3 3"])
+        late = [artist("A", [album(1, "due"), album(2, "mp3", [file(quality="MP3-320", below_cutoff=True)])]
+                       + [album(number, "not due", searched=NOW - DAY) for number in range(3, 9)])]
+        self.assertEqual([entry.title for _, entry in arr_sync.search_order(late, NOW, set(), "Lossless")],
+                         ["due", "mp3"] + ["not due"] * 6)
         self.assertEqual(order(6), ["0", "1", "2", "3", "4", "5"])
 
     def search(self, health, statuses=("completed",) * 9, limit=2, check="completed"):
